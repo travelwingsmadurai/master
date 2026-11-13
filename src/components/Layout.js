@@ -154,7 +154,7 @@ const items = [
 
   // 4. Payments (Outflows & Banking)
   { name: 'Payment Voucher', path: '/payment-voucher', icon: AccountBalanceRounded, color: '#0b8fba' },
-  { name: 'Accounts', path: '/bank-ledger', icon: AccountBalanceRounded, color: '#3478c8' },
+  { name: 'Bank Reconciliation', path: '/bank-ledger', icon: AccountBalanceRounded, color: '#3478c8' },
 
   // 5. Reports & Ledgers (Analysis)
   { name: 'Outstanding', path: '/outstanding', icon: AccountBalanceWalletRounded, color: '#e68a00' },

@@ -1,833 +1,617 @@
+// src/pages/BankManagement.js
 import React, { useState, useEffect } from 'react';
-import { jsPDF } from 'jspdf';
-import 'jspdf-autotable';
-import { 
-  Button, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, 
-  Paper, Container, Typography, TextField, Dialog, DialogTitle, DialogContent, 
-  DialogActions, MenuItem, Select, InputLabel, FormControl, Box, IconButton,
-  Tooltip
+import {
+  Box, Typography, Paper, Button, TextField, Table, TableBody,
+  TableCell, TableContainer, TableHead, TableRow, Dialog, DialogTitle,
+  DialogContent, DialogActions, IconButton, Tooltip, Alert,
+  InputAdornment, CircularProgress, Grid, Avatar, Chip,
+  FormControl, InputLabel, Select, MenuItem
 } from '@mui/material';
-import { 
-  PictureAsPdf, Add, Receipt, Payment, Cancel, DateRange, 
-  Edit, Delete, Search, FilterList, Clear 
+import {
+  Add, Edit, Delete, Search, AccountBalance, Visibility, VisibilityOff, Clear,
+  ReceiptLong
 } from '@mui/icons-material';
-import { addDoc, collection, getDocs, doc, updateDoc, deleteDoc, query, where, orderBy } from 'firebase/firestore';
+import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, query, where } from 'firebase/firestore';
 import { db } from '../config/firebase';
 
-// Use native date input instead of MUI DatePicker
-const DatePickerInput = ({ label, value, onChange }) => (
-  <TextField
-    label={label}
-    type="date"
-    fullWidth
-    variant="standard"
-    InputLabelProps={{ shrink: true }}
-    value={value}
-    onChange={onChange}
-  />
-);
-
-const BankLedger = () => {
-  const [accountData, setAccountData] = useState({
-    ledgerName: 'Travels Wings',
-    currentMonth: '',
-    openingBalance: 0,
-    transactions: [],
-    totals: {
-      akbDr: 0,
-      akbCr: 0,
-      bill: 0,
-      earning: 0,
-      balance: 0
-    }
-  });
-
+const BankManagement = () => {
+  const [banks, setBanks] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [success, setSuccess] = useState('');
+  
+  // Search state
+  const [searchTerm, setSearchTerm] = useState('');
+  
+  // Dialog state
   const [openDialog, setOpenDialog] = useState(false);
-  const [openDateRangeDialog, setOpenDateRangeDialog] = useState(false);
-  const [openFilterDialog, setOpenFilterDialog] = useState(false);
-  const [editingTransaction, setEditingTransaction] = useState(null);
-  const [newTransaction, setNewTransaction] = useState({
-    date: new Date().toISOString().split('T')[0],
-    name: '',
-    amount: '',
-    type: 'receipt',
-    bill: '',
-    earning: '',
-    reference: ''
+  const [editingId, setEditingId] = useState(null);
+  
+  // Split Opening Balance into Credit and Debit
+  const [formData, setFormData] = useState({ 
+    bankName: '', 
+    accountNumber: '', 
+    openingCredit: '', 
+    openingDebit: '' 
   });
+  
+  // Visibility state for masked accounts
+  const [visibleAccounts, setVisibleAccounts] = useState({});
 
-  const [dateRange, setDateRange] = useState({
-    startDate: new Date().toISOString().split('T')[0],
-    endDate: new Date().toISOString().split('T')[0]
-  });
+  // ─── Bank Statement State ───
+  const [statementBankId, setStatementBankId] = useState('');
+  const [statementTxns, setStatementTxns] = useState([]);
+  const [statementLoading, setStatementLoading] = useState(false);
 
-  const [filters, setFilters] = useState({
-    reference: '',
-    type: '',
-    startDate: '',
-    endDate: ''
-  });
+  const banksCollectionRef = collection(db, 'banks');
 
-  // Set current month in format "Month YYYY"
   useEffect(() => {
-    const now = new Date();
-    const month = now.toLocaleString('default', { month: 'long' });
-    const year = now.getFullYear();
-    setAccountData(prev => ({
-      ...prev,
-      currentMonth: `${month} ${year}`
-    }));
+    fetchBanks();
   }, []);
 
-  // Fetch transactions from Firestore
-  useEffect(() => {
-    const fetchTransactions = async () => {
-      try {
-        setLoading(true);
-        const transactionsRef = collection(db, 'bankLedger');
-        const q = query(transactionsRef, orderBy('date'));
-        const querySnapshot = await getDocs(q);
-        
-        const transactions = [];
-        querySnapshot.forEach((doc) => {
-          transactions.push({ id: doc.id, ...doc.data() });
-        });
+  const fetchBanks = async () => {
+    setLoading(true);
+    try {
+      const snap = await getDocs(banksCollectionRef);
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      data.sort((a, b) => (a.bankName || '').localeCompare(b.bankName || ''));
+      setBanks(data);
+    } catch (err) {
+      console.error("Error fetching banks:", err);
+      setError('Failed to load bank list.');
+    } finally {
+      setLoading(false);
+    }
+  };
 
-        // Calculate opening balance (last month's closing balance)
-        let openingBalance = 0;
-        if (transactions.length > 0) {
-          const lastTransaction = transactions[transactions.length - 1];
-          if (lastTransaction.type === 'closing') {
-            openingBalance = lastTransaction.balance;
-          }
-        }
-
-        setAccountData(prev => ({
-          ...prev,
-          openingBalance,
-          transactions: transactions.filter(t => t.type !== 'closing')
-        }));
-        
-        calculateTotals();
-      } catch (error) {
-        console.error("Error fetching transactions: ", error);
-      } finally {
-        setLoading(false);
+  const handleOpenDialog = (bank = null) => {
+    setError(null);
+    setSuccess('');
+    if (bank) {
+      setEditingId(bank.id);
+      
+      // Backwards compatibility for older banks that only had a single 'openingBalance'
+      let creditVal = bank.openingCredit;
+      let debitVal = bank.openingDebit;
+      
+      if (creditVal === undefined && debitVal === undefined) {
+        if (bank.openingBalance > 0) creditVal = bank.openingBalance;
+        if (bank.openingBalance < 0) debitVal = Math.abs(bank.openingBalance);
       }
-    };
 
-    fetchTransactions();
-  }, []);
-
-  // Calculate totals whenever transactions change
-  useEffect(() => {
-    calculateTotals();
-  }, [accountData.transactions]);
-
-  const calculateTotals = () => {
-    const totals = {
-      akbDr: 0,
-      akbCr: 0,
-      bill: 0,
-      earning: 0
-    };
-
-    accountData.transactions.forEach(transaction => {
-      if (transaction.akbDr) totals.akbDr += transaction.akbDr;
-      if (transaction.akbCr) totals.akbCr += transaction.akbCr;
-      if (transaction.bill) totals.bill += transaction.bill;
-      if (transaction.earning) totals.earning += transaction.earning;
-    });
-
-    totals.balance = accountData.openingBalance + totals.akbDr - totals.akbCr;
-
-    setAccountData(prev => ({
-      ...prev,
-      totals
-    }));
-  };
-
-  const formatNumber = (num) => {
-    if (num === null || num === undefined) return '';
-    return num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  };
-
-  const handleAddTransaction = async () => {
-    try {
-      const transaction = {
-        date: newTransaction.date,
-        name: newTransaction.name,
-        akbDr: newTransaction.type === 'payment' || newTransaction.type === 'cancellation' ? parseFloat(newTransaction.amount) : null,
-        akbCr: newTransaction.type === 'receipt' ? parseFloat(newTransaction.amount) : null,
-        bill: newTransaction.bill ? parseFloat(newTransaction.bill) : null,
-        earning: newTransaction.type === 'receipt' && newTransaction.bill && newTransaction.amount 
-          ? parseFloat(newTransaction.bill) - parseFloat(newTransaction.amount) 
-          : null,
-        type: newTransaction.type,
-        reference: newTransaction.reference,
-        createdAt: new Date().toISOString()
-      };
-
-      // Add to Firestore
-      const docRef = await addDoc(collection(db, 'bankLedger'), transaction);
-      
-      // Update local state
-      setAccountData(prev => ({
-        ...prev,
-        transactions: [...prev.transactions, { id: docRef.id, ...transaction }]
-      }));
-
-      resetTransactionForm();
-      setOpenDialog(false);
-    } catch (error) {
-      console.error("Error adding transaction: ", error);
+      setFormData({ 
+        bankName: bank.bankName, 
+        accountNumber: bank.accountNumber,
+        openingCredit: creditVal ? String(creditVal) : '',
+        openingDebit: debitVal ? String(debitVal) : ''
+      });
+    } else {
+      setEditingId(null);
+      setFormData({ bankName: '', accountNumber: '', openingCredit: '', openingDebit: '' });
     }
-  };
-
-  const handleUpdateTransaction = async () => {
-    try {
-      const transaction = {
-        date: newTransaction.date,
-        name: newTransaction.name,
-        akbDr: newTransaction.type === 'payment' || newTransaction.type === 'cancellation' ? parseFloat(newTransaction.amount) : null,
-        akbCr: newTransaction.type === 'receipt' ? parseFloat(newTransaction.amount) : null,
-        bill: newTransaction.bill ? parseFloat(newTransaction.bill) : null,
-        earning: newTransaction.type === 'receipt' && newTransaction.bill && newTransaction.amount 
-          ? parseFloat(newTransaction.bill) - parseFloat(newTransaction.amount) 
-          : null,
-        type: newTransaction.type,
-        reference: newTransaction.reference
-      };
-
-      // Update in Firestore
-      await updateDoc(doc(db, 'bankLedger', editingTransaction.id), transaction);
-      
-      // Update local state
-      setAccountData(prev => ({
-        ...prev,
-        transactions: prev.transactions.map(t => 
-          t.id === editingTransaction.id ? { ...t, ...transaction } : t
-        )
-      }));
-
-      resetTransactionForm();
-      setOpenDialog(false);
-      setEditingTransaction(null);
-    } catch (error) {
-      console.error("Error updating transaction: ", error);
-    }
-  };
-
-  const handleDeleteTransaction = async (id) => {
-    try {
-      // Delete from Firestore
-      await deleteDoc(doc(db, 'bankLedger', id));
-      
-      // Update local state
-      setAccountData(prev => ({
-        ...prev,
-        transactions: prev.transactions.filter(t => t.id !== id)
-      }));
-    } catch (error) {
-      console.error("Error deleting transaction: ", error);
-    }
-  };
-
-  const handleEditTransaction = (transaction) => {
-    setEditingTransaction(transaction);
-    setNewTransaction({
-      date: transaction.date,
-      name: transaction.name,
-      amount: transaction.akbDr ? transaction.akbDr.toString() : transaction.akbCr.toString(),
-      type: transaction.type,
-      bill: transaction.bill ? transaction.bill.toString() : '',
-      earning: transaction.earning ? transaction.earning.toString() : '',
-      reference: transaction.reference || ''
-    });
     setOpenDialog(true);
   };
 
-  const resetTransactionForm = () => {
-    setNewTransaction({
-      date: new Date().toISOString().split('T')[0],
-      name: '',
-      amount: '',
-      type: 'receipt',
-      bill: '',
-      earning: '',
-      reference: ''
-    });
+  const handleCloseDialog = () => {
+    setOpenDialog(false);
+    setFormData({ bankName: '', accountNumber: '', openingCredit: '', openingDebit: '' });
+    setEditingId(null);
   };
 
-  const handleBillChange = (e) => {
-    const billValue = e.target.value;
-    setNewTransaction({
-      ...newTransaction,
-      bill: billValue,
-      earning: billValue && newTransaction.amount ? (parseFloat(billValue) - parseFloat(newTransaction.amount)) : ''
-    });
+  const handleInputChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({ ...prev, [name]: value }));
   };
 
-  const handleAmountChange = (e) => {
-    const amountValue = e.target.value;
-    setNewTransaction({
-      ...newTransaction,
-      amount: amountValue,
-      earning: newTransaction.bill && amountValue ? (parseFloat(newTransaction.bill) - parseFloat(amountValue)) : ''
-    });
-  };
-
-  const generatePDF = (startDate = null, endDate = null, filteredData = null) => {
-    const doc = new jsPDF({
-      orientation: 'landscape',
-      unit: 'mm'
-    });
-
-    // Use filtered data if provided, otherwise use all transactions
-    let transactionsToExport = filteredData || accountData.transactions;
-    let dateRangeTitle = accountData.currentMonth;
+  const handleSave = async () => {
+    const nameClean = formData.bankName.trim();
+    const accClean = formData.accountNumber.trim();
+    const opCredit = parseFloat(formData.openingCredit) || 0;
+    const opDebit = parseFloat(formData.openingDebit) || 0;
     
-    // Apply date range filter if provided
-    if (startDate && endDate) {
-      transactionsToExport = transactionsToExport.filter(transaction => {
-        return transaction.date >= startDate && transaction.date <= endDate;
-      });
-      
-      dateRangeTitle = `${startDate} to ${endDate}`;
+    // Net opening balance = Credit - Debit
+    const netOpening = opCredit - opDebit;
+
+    if (!nameClean || !accClean) {
+      setError('Both Bank Name and Account Number are required.');
+      return;
     }
 
-    // Calculate totals for exported transactions
-    const exportTotals = {
-      akbDr: 0,
-      akbCr: 0,
-      bill: 0,
-      earning: 0
-    };
-
-    transactionsToExport.forEach(transaction => {
-      if (transaction.akbDr) exportTotals.akbDr += transaction.akbDr;
-      if (transaction.akbCr) exportTotals.akbCr += transaction.akbCr;
-      if (transaction.bill) exportTotals.bill += transaction.bill;
-      if (transaction.earning) exportTotals.earning += transaction.earning;
-    });
-
-    exportTotals.balance = accountData.openingBalance + exportTotals.akbDr - exportTotals.akbCr;
-
-    // Header styling
-    const headerStyles = {
-      fillColor: [41, 128, 185],
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      halign: 'center'
-    };
-
-    // Table headers
-    const headers = [
-      { title: 'Date', dataKey: 'date' },
-      { title: 'Name', dataKey: 'name' },
-      { title: 'Reference', dataKey: 'reference' },
-      { title: 'Debit (₹)', dataKey: 'akbDr' },
-      { title: 'Credit (₹)', dataKey: 'akbCr' },
-      { title: 'Bill (₹)', dataKey: 'bill' },
-      { title: 'Earning (₹)', dataKey: 'earning' },
-      { title: 'Type', dataKey: 'type' }
-    ];
-
-    // Prepare data for the table
-    const tableData = transactionsToExport.map(transaction => ({
-      date: transaction.date,
-      name: transaction.name,
-      reference: transaction.reference || '-',
-      akbDr: transaction.akbDr ? formatNumber(transaction.akbDr) : '-',
-      akbCr: transaction.akbCr ? formatNumber(transaction.akbCr) : '-',
-      bill: transaction.bill ? formatNumber(transaction.bill) : '-',
-      earning: transaction.earning ? formatNumber(transaction.earning) : '-',
-      type: transaction.type === 'receipt' ? 'Receipt' : 
-            transaction.type === 'payment' ? 'Payment' : 
-            transaction.type === 'cancellation' ? 'Cancellation' : ''
-    }));
-
-    // Add title and header
-    doc.setFontSize(16);
-    doc.setTextColor(41, 128, 185);
-    doc.setFont('helvetica', 'bold');
-    doc.text(`${accountData.ledgerName} - Account Statement`, 148, 15, { align: 'center' });
-    
-    doc.setFontSize(12);
-    doc.setTextColor(0, 0, 0);
-    doc.text(`Period: ${dateRangeTitle}`, 148, 22, { align: 'center' });
-    doc.text(`Opening Balance: ₹${formatNumber(accountData.openingBalance)}`, 14, 30);
-
-    // Create the table
-    doc.autoTable({
-      startY: 35,
-      head: [headers.map(header => header.title)],
-      headStyles: headerStyles,
-      body: tableData.map(row => headers.map(header => row[header.dataKey])),
-      columnStyles: {
-        0: { cellWidth: 20, halign: 'center' },
-        1: { cellWidth: 40 },
-        2: { cellWidth: 30 },
-        3: { cellWidth: 25, halign: 'right' },
-        4: { cellWidth: 25, halign: 'right' },
-        5: { cellWidth: 25, halign: 'right' },
-        6: { cellWidth: 25, halign: 'right' },
-        7: { cellWidth: 20, halign: 'center' }
-      },
-      styles: {
-        fontSize: 9,
-        cellPadding: 3,
-        overflow: 'linebreak'
-      },
-      alternateRowStyles: {
-        fillColor: [245, 245, 245]
-      },
-      margin: { top: 35 }
-    });
-
-    // Add totals row
-    const lastTable = doc.lastAutoTable;
-    const finalY = lastTable.finalY + 10;
-
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'bold');
-    doc.text('Totals:', 100, finalY);
-    doc.text(exportTotals.akbDr ? `₹${formatNumber(exportTotals.akbDr)}` : '-', 100 + 25 + 40 + 30, finalY, { align: 'right' });
-    doc.text(exportTotals.akbCr ? `₹${formatNumber(exportTotals.akbCr)}` : '-', 100 + 25 + 40 + 30 + 25, finalY, { align: 'right' });
-    doc.text(exportTotals.bill ? `₹${formatNumber(exportTotals.bill)}` : '-', 100 + 25 + 40 + 30 + 25 + 25, finalY, { align: 'right' });
-    doc.text(exportTotals.earning ? `₹${formatNumber(exportTotals.earning)}` : '-', 100 + 25 + 40 + 30 + 25 + 25 + 25, finalY, { align: 'right' });
-
-    // Add closing balance
-    doc.text('Closing Balance:', 100, finalY + 10);
-    doc.text(`₹${formatNumber(exportTotals.balance)}`, 100 + 25 + 40 + 30, finalY + 10, { align: 'right' });
-
-    // Add footer
-    doc.setFontSize(8);
-    doc.setTextColor(100);
-    doc.text(`Generated on: ${new Date().toLocaleString()}`, 14, 200);
-    doc.text('© Travels Wings Accounting System', 275, 200, { align: 'right' });
-
-    // Save the PDF
-    const fileName = startDate && endDate 
-      ? `${accountData.ledgerName.replace(' ', '_')}_Statement_${startDate}_to_${endDate}.pdf`
-      : `${accountData.ledgerName.replace(' ', '_')}_Statement_${accountData.currentMonth.replace(' ', '_')}.pdf`;
-    
-    doc.save(fileName);
-  };
-
-  const handleGenerateWithDateRange = () => {
-    if (dateRange.startDate && dateRange.endDate) {
-      generatePDF(dateRange.startDate, dateRange.endDate);
-      setOpenDateRangeDialog(false);
-    }
-  };
-
-  const applyFilters = () => {
-    let filtered = [...accountData.transactions];
-    
-    if (filters.reference) {
-      filtered = filtered.filter(t => 
-        t.reference && t.reference.toLowerCase().includes(filters.reference.toLowerCase())
-      );
-    }
-    
-    if (filters.type) {
-      filtered = filtered.filter(t => t.type === filters.type);
-    }
-    
-    if (filters.startDate && filters.endDate) {
-      filtered = filtered.filter(t => 
-        t.date >= filters.startDate && t.date <= filters.endDate
-      );
-    }
-    
-    generatePDF(null, null, filtered);
-    setOpenFilterDialog(false);
-  };
-
-  const clearFilters = () => {
-    setFilters({
-      reference: '',
-      type: '',
-      startDate: '',
-      endDate: ''
-    });
-  };
-
-  const fetchTransactionDetails = async (reference, type) => {
-    try {
-      // This is a placeholder - you would implement actual API calls to your systems
-      // to fetch details based on reference number
-      let details = {};
-      
-      if (type === 'receipt') {
-        // Simulate fetching receipt details
-        details = {
-          name: 'Sample Passenger',
-          amount: '10000',
-          bill: '10500'
-        };
-      } else if (type === 'payment') {
-        // Simulate fetching payment details
-        details = {
-          name: 'Sample Vendor',
-          amount: '5000'
-        };
-      } else if (type === 'cancellation') {
-        // Simulate fetching cancellation details
-        details = {
-          name: 'Cancelled Passenger',
-          amount: '7500'
-        };
-      }
-      
-      setNewTransaction(prev => ({
-        ...prev,
-        name: details.name,
-        amount: details.amount,
-        bill: details.bill || '',
-        earning: details.bill && details.amount ? (parseFloat(details.bill) - parseFloat(details.amount)) : ''
-      }));
-      
-    } catch (error) {
-      console.error("Error fetching transaction details: ", error);
-    }
-  };
-
-  const filteredTransactions = accountData.transactions.filter(transaction => {
-    return (
-      (!filters.reference || (transaction.reference && transaction.reference.toLowerCase().includes(filters.reference.toLowerCase()))) &&
-      (!filters.type || transaction.type === filters.type) &&
-      (!filters.startDate || !filters.endDate || (transaction.date >= filters.startDate && transaction.date <= filters.endDate))
+    const isDuplicate = banks.some(b => 
+      (b.bankName.toLowerCase() === nameClean.toLowerCase() || 
+       b.accountNumber === accClean) && 
+      b.id !== editingId
     );
+
+    if (isDuplicate) {
+      setError('A bank with this Name or Account Number already exists.');
+      return;
+    }
+
+    try {
+      if (editingId) {
+        await updateDoc(doc(db, 'banks', editingId), {
+          bankName: nameClean,
+          accountNumber: accClean,
+          openingCredit: opCredit,
+          openingDebit: opDebit,
+          openingBalance: netOpening, // Kept for backwards compatibility
+          updatedAt: new Date().toISOString()
+        });
+        setSuccess('Bank updated successfully.');
+      } else {
+        await addDoc(banksCollectionRef, {
+          bankName: nameClean,
+          accountNumber: accClean,
+          openingCredit: opCredit,
+          openingDebit: opDebit,
+          openingBalance: netOpening, // Kept for backwards compatibility
+          createdAt: new Date().toISOString()
+        });
+        setSuccess('Bank added successfully.');
+      }
+      handleCloseDialog();
+      fetchBanks();
+      
+      // If the updated bank is currently selected in the statement, refresh it
+      if (statementBankId === editingId) {
+        handleStatementBankChange({ target: { value: editingId } });
+      }
+    } catch (err) {
+      console.error("Error saving bank:", err);
+      setError('Failed to save bank details.');
+    }
+  };
+
+  const handleDelete = async (id, bankName) => {
+    if (!window.confirm(`Are you sure you want to delete ${bankName}?`)) return;
+
+    try {
+      const q = query(collection(db, 'bankLedger'), where('bankId', '==', id));
+      const snap = await getDocs(q);
+      
+      const qName = query(collection(db, 'bankLedger'), where('bankName', '==', bankName));
+      const snapName = await getDocs(qName);
+
+      if (!snap.empty || !snapName.empty) {
+        setError(`Cannot delete: This bank is linked to existing transactions in the ledger.`);
+        setSuccess('');
+        return;
+      }
+
+      await deleteDoc(doc(db, 'banks', id));
+      setSuccess('Bank deleted successfully.');
+      setError(null);
+      fetchBanks();
+      
+      if (statementBankId === id) {
+        setStatementBankId('');
+        setStatementTxns([]);
+      }
+    } catch (err) {
+      console.error("Error deleting bank:", err);
+      setError('Failed to delete bank. Ensure you have permission.');
+    }
+  };
+
+  const toggleVisibility = (id) => {
+    setVisibleAccounts(prev => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const maskAccount = (acc) => {
+    if (!acc) return '';
+    const str = String(acc);
+    if (str.length <= 4) return str;
+    return '•'.repeat(str.length - 4) + str.slice(-4);
+  };
+
+  const filteredBanks = banks.filter(b => {
+    const term = searchTerm.toLowerCase();
+    return b.bankName?.toLowerCase().includes(term) || b.accountNumber?.includes(term);
   });
 
+  // ─── Fetch Bank Statement Details ───
+  const handleStatementBankChange = async (e) => {
+    const bankId = e.target.value;
+    setStatementBankId(bankId);
+    
+    if (!bankId) {
+      setStatementTxns([]);
+      return;
+    }
+
+    setStatementLoading(true);
+    try {
+      const selectedBank = banks.find(b => b.id === bankId);
+      
+      // Fetch Credits (Receipts)
+      const qReceipts = query(collection(db, 'receipts'), where('bankId', '==', bankId));
+      const receiptsSnap = await getDocs(qReceipts);
+      const receipts = receiptsSnap.docs.map(d => {
+        const x = d.data();
+        return {
+          id: d.id,
+          date: x.date,
+          party: x.customerName || 'Customer',
+          type: 'Receipt (Credit)',
+          credit: Number(x.amount) || 0,
+          debit: 0,
+          ref: x.receiptNo
+        };
+      });
+
+      // Fetch Debits (Supplier Payments)
+      const qVouchers = query(collection(db, 'supplierPaymentVouchers'), where('bankId', '==', bankId));
+      const vouchersSnap = await getDocs(qVouchers);
+      const vouchers = vouchersSnap.docs.map(d => {
+        const x = d.data();
+        return {
+          id: d.id,
+          date: x.date,
+          party: x.supplierName || 'Supplier',
+          type: 'Payment (Debit)',
+          credit: 0,
+          debit: Number(x.amount) || 0,
+          ref: x.voucherNo
+        };
+      });
+
+      // Combine, Sort by Date, and Calculate Running Balance starting from Net Opening Balance
+      const combined = [...receipts, ...vouchers].sort((a, b) => new Date(a.date) - new Date(b.date));
+      
+      // Fallback in case older bank doesn't have Credit/Debit fields
+      const initialOpBal = (Number(selectedBank?.openingCredit) || 0) - (Number(selectedBank?.openingDebit) || 0) || Number(selectedBank?.openingBalance) || 0;
+      
+      let currentBalance = initialOpBal;
+      const withBalances = combined.map(txn => {
+        currentBalance += (txn.credit - txn.debit);
+        return { ...txn, balance: currentBalance };
+      });
+
+      setStatementTxns(withBalances);
+    } catch (err) {
+      console.error("Error fetching bank statement:", err);
+      setError('Failed to load statement for this bank.');
+    } finally {
+      setStatementLoading(false);
+    }
+  };
+
+  const totalCredit = statementTxns.reduce((sum, t) => sum + t.credit, 0);
+  const totalDebit = statementTxns.reduce((sum, t) => sum + t.debit, 0);
+  
+  const selectedBankObj = banks.find(b => b.id === statementBankId);
+  const currentOpeningCredit = Number(selectedBankObj?.openingCredit) || 0;
+  const currentOpeningDebit = Number(selectedBankObj?.openingDebit) || 0;
+  const currentNetOpening = currentOpeningCredit - currentOpeningDebit;
+
+  const inputStyle = {
+    '& .MuiOutlinedInput-root': {
+      borderRadius: 2, backgroundColor: '#fff',
+      '& fieldset': { borderColor: '#e0e0e0' },
+      '&:hover fieldset': { borderColor: '#1976d2' }
+    }
+  };
+
   return (
-    <Container maxWidth="lg" sx={{ mt: 4 }}>
-      <Typography variant="h4" gutterBottom>
-        Account Statement Generator
-      </Typography>
+    <Box sx={{ maxWidth: 1200, mx: 'auto', pb: 4 }}>
       
-      <Typography variant="h6" gutterBottom>
-        {accountData.ledgerName} - {accountData.currentMonth}
-      </Typography>
-      
-      <Typography variant="subtitle1" gutterBottom>
-        Opening Balance: ₹{formatNumber(accountData.openingBalance)}
-      </Typography>
-      
-      <Box sx={{ display: 'flex', gap: '16px', marginBottom: '16px', flexWrap: 'wrap' }}>
-        <Button
-          variant="contained"
-          color="primary"
-          startIcon={<Receipt />}
-          onClick={() => {
-            setNewTransaction(prev => ({ ...prev, type: 'receipt' }));
-            setEditingTransaction(null);
-            setOpenDialog(true);
-          }}
-        >
-          Add Receipt
-        </Button>
-        
-        <Button
-          variant="contained"
-          color="secondary"
-          startIcon={<Payment />}
-          onClick={() => {
-            setNewTransaction(prev => ({ ...prev, type: 'payment' }));
-            setEditingTransaction(null);
-            setOpenDialog(true);
-          }}
-        >
-          Add Payment
-        </Button>
-        
-        <Button
-          variant="contained"
-          color="error"
-          startIcon={<Cancel />}
-          onClick={() => {
-            setNewTransaction(prev => ({ ...prev, type: 'cancellation' }));
-            setEditingTransaction(null);
-            setOpenDialog(true);
-          }}
-        >
-          Add Cancellation
-        </Button>
-        
-        <Button
-          variant="contained"
-          startIcon={<PictureAsPdf />}
-          onClick={() => generatePDF()}
-          disabled={loading}
-        >
-          Generate Full PDF
-        </Button>
-        
-        <Button
-          variant="outlined"
-          startIcon={<DateRange />}
-          onClick={() => setOpenDateRangeDialog(true)}
-          disabled={loading}
-        >
-          Export Date Range
-        </Button>
-        
-        <Button
-          variant="outlined"
-          startIcon={<FilterList />}
-          onClick={() => setOpenFilterDialog(true)}
-          disabled={loading}
-          sx={{ ml: 'auto' }}
-        >
-          Filter
-        </Button>
-        
-        {(filters.reference || filters.type || filters.startDate || filters.endDate) && (
-          <Tooltip title="Clear Filters">
-            <IconButton onClick={clearFilters}>
-              <Clear />
-            </IconButton>
-          </Tooltip>
-        )}
+      {/* Header Banner */}
+      <Box sx={{
+        position: 'relative', borderRadius: 3, overflow: 'hidden', mb: 4, px: 4, py: 2.5,
+        minHeight: 120, background: 'linear-gradient(90deg, #e3f2fd 0%, #bbdefb 100%)',
+        display: 'flex', alignItems: 'center'
+      }}>
+        <Box sx={{ zIndex: 1 }}>
+          <Typography variant="h4" fontWeight="800" color="#0d47a1" gutterBottom>
+            Bank Management
+          </Typography>
+          <Typography variant="subtitle1" color="#424242" fontWeight="500">
+            Manage accounts and view detailed bank statements.
+          </Typography>
+        </Box>
       </Box>
-      
-      {loading ? (
-        <Typography variant="body1">Loading transactions...</Typography>
-      ) : (
-        <>
-          <TableContainer component={Paper} sx={{ mb: 4 }}>
-            <Table size="small">
-              <TableHead>
+
+      {error && <Alert severity="error" sx={{ mb: 3 }} onClose={() => setError(null)}>{error}</Alert>}
+      {success && <Alert severity="success" sx={{ mb: 3 }} onClose={() => setSuccess('')}>{success}</Alert>}
+
+      <Paper elevation={0} sx={{ p: 4, borderRadius: 3, border: '1px solid #e0e0e0' }}>
+        
+        {/* Toolbar */}
+        <Box display="flex" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={2} mb={3}>
+          <Box display="flex" alignItems="center" gap={2}>
+            <Avatar sx={{ bgcolor: '#1976d2', width: 54, height: 54 }}>
+              <AccountBalance fontSize="large" />
+            </Avatar>
+            <Box>
+              <Typography variant="h5" fontWeight="bold">Registered Banks</Typography>
+              <Typography variant="body2" color="text.secondary">{banks.length} account(s) registered</Typography>
+            </Box>
+          </Box>
+          
+          <Box display="flex" gap={2} alignItems="center" flexWrap="wrap">
+            <TextField
+              size="small"
+              placeholder="Search by bank name or account..."
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              sx={{ minWidth: 280, ...inputStyle }}
+              InputProps={{
+                startAdornment: <InputAdornment position="start"><Search /></InputAdornment>,
+                endAdornment: searchTerm && (
+                  <InputAdornment position="end">
+                    <IconButton size="small" onClick={() => setSearchTerm('')}><Clear fontSize="small" /></IconButton>
+                  </InputAdornment>
+                )
+              }}
+            />
+            <Button 
+              variant="contained" 
+              startIcon={<Add />} 
+              onClick={() => handleOpenDialog()}
+              sx={{ height: 40, bgcolor: '#1976d2', '&:hover': { bgcolor: '#1565c0' } }}
+            >
+              Add New Bank
+            </Button>
+          </Box>
+        </Box>
+
+        {/* Bank List Table */}
+        {loading ? (
+          <Box display="flex" justifyContent="center" py={5}><CircularProgress /></Box>
+        ) : (
+          <TableContainer>
+            <Table>
+              <TableHead sx={{ bgcolor: '#f5f7fa' }}>
                 <TableRow>
-                  <TableCell>Date</TableCell>
-                  <TableCell>Name</TableCell>
-                  <TableCell>Reference</TableCell>
-                  <TableCell align="right">Debit (₹)</TableCell>
-                  <TableCell align="right">Credit (₹)</TableCell>
-                  <TableCell align="right">Bill (₹)</TableCell>
-                  <TableCell align="right">Earning (₹)</TableCell>
-                  <TableCell>Type</TableCell>
-                  <TableCell>Actions</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Bank Name</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Account Number</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Net Opening Balance (₹)</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold', width: '150px' }}>Actions</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
-                {filteredTransactions.map((row, index) => (
-                  <TableRow key={index}>
-                    <TableCell>{row.date}</TableCell>
-                    <TableCell>{row.name}</TableCell>
-                    <TableCell>{row.reference}</TableCell>
-                    <TableCell align="right">{formatNumber(row.akbDr)}</TableCell>
-                    <TableCell align="right">{formatNumber(row.akbCr)}</TableCell>
-                    <TableCell align="right">{formatNumber(row.bill)}</TableCell>
-                    <TableCell align="right">{formatNumber(row.earning)}</TableCell>
-                    <TableCell>
-                      {row.type === 'receipt' ? 'Receipt' : 
-                       row.type === 'payment' ? 'Payment' : 
-                       row.type === 'cancellation' ? 'Cancellation' :
-                       row.type === 'opening' ? 'Opening' : ''}
-                    </TableCell>
-                    <TableCell>
-                      <IconButton size="small" onClick={() => handleEditTransaction(row)}>
-                        <Edit fontSize="small" />
-                      </IconButton>
-                      <IconButton size="small" onClick={() => handleDeleteTransaction(row.id)}>
-                        <Delete fontSize="small" />
-                      </IconButton>
+                {filteredBanks.length > 0 ? (
+                  filteredBanks.map((bank) => {
+                    // Fallback for older banks
+                    const net = bank.openingCredit !== undefined 
+                      ? (Number(bank.openingCredit) - Number(bank.openingDebit)) 
+                      : Number(bank.openingBalance);
+                      
+                    return (
+                      <TableRow key={bank.id} hover>
+                        <TableCell>
+                          <Typography fontWeight="600" color="primary.main">{bank.bankName}</Typography>
+                        </TableCell>
+                        <TableCell>
+                          <Box display="flex" alignItems="center" gap={1}>
+                            <Typography sx={{ fontFamily: 'monospace', fontSize: '1rem' }}>
+                              {visibleAccounts[bank.id] ? bank.accountNumber : maskAccount(bank.accountNumber)}
+                            </Typography>
+                            <IconButton size="small" onClick={() => toggleVisibility(bank.id)}>
+                              {visibleAccounts[bank.id] ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
+                            </IconButton>
+                          </Box>
+                        </TableCell>
+                        <TableCell>
+                          <Typography fontWeight="500" color={net < 0 ? "error.main" : "text.primary"}>
+                            {Number(net || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          </Typography>
+                        </TableCell>
+                        <TableCell>
+                          <Tooltip title="Edit Bank">
+                            <IconButton color="primary" size="small" onClick={() => handleOpenDialog(bank)}>
+                              <Edit fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                          <Tooltip title="Delete Bank">
+                            <IconButton color="error" size="small" onClick={() => handleDelete(bank.id, bank.bankName)}>
+                              <Delete fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                ) : (
+                  <TableRow>
+                    <TableCell colSpan={4} align="center" sx={{ py: 5 }}>
+                      <Typography color="text.secondary">No banks found matching your search.</Typography>
                     </TableCell>
                   </TableRow>
-                ))}
+                )}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        )}
+      </Paper>
+
+      {/* ─── BANK STATEMENT SECTION (At the end) ─── */}
+      <Paper elevation={0} sx={{ p: 4, mt: 4, borderRadius: 3, border: '1px solid #1976d2', bgcolor: '#f8fbff' }}>
+        <Box display="flex" alignItems="center" gap={2} mb={3}>
+          <Avatar sx={{ bgcolor: '#2e7d32', width: 54, height: 54 }}>
+            <ReceiptLong fontSize="large" />
+          </Avatar>
+          <Box>
+            <Typography variant="h5" fontWeight="bold" color="#1b5e20">Bank Statement</Typography>
+            <Typography variant="body2" color="text.secondary">
+              Select a bank account below to view all its transactions and running balance.
+            </Typography>
+          </Box>
+        </Box>
+
+        <FormControl fullWidth sx={{ mb: 4, maxWidth: 400, ...inputStyle }}>
+          <InputLabel>Choose Bank Account</InputLabel>
+          <Select 
+            value={statementBankId} 
+            onChange={handleStatementBankChange}
+            label="Choose Bank Account"
+          >
+            <MenuItem value=""><em>-- Select a bank --</em></MenuItem>
+            {banks.map(b => (
+              <MenuItem key={b.id} value={b.id}>
+                {b.bankName} (••••{String(b.accountNumber).slice(-4)})
+              </MenuItem>
+            ))}
+          </Select>
+        </FormControl>
+
+        {statementLoading ? (
+          <Box display="flex" justifyContent="center" py={5}><CircularProgress /></Box>
+        ) : statementBankId ? (
+          <TableContainer component={Paper} variant="outlined" sx={{ bgcolor: '#fff' }}>
+            <Table>
+              <TableHead sx={{ bgcolor: '#e8f5e9' }}>
                 <TableRow>
-                  <TableCell colSpan={3} align="right"><strong>Total</strong></TableCell>
-                  <TableCell align="right"><strong>{formatNumber(accountData.totals.akbDr)}</strong></TableCell>
-                  <TableCell align="right"><strong>{formatNumber(accountData.totals.akbCr)}</strong></TableCell>
-                  <TableCell align="right"><strong>{formatNumber(accountData.totals.bill)}</strong></TableCell>
-                  <TableCell align="right"><strong>{formatNumber(accountData.totals.earning)}</strong></TableCell>
-                  <TableCell colSpan={2}></TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Date</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Customer / Party</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Transaction Type</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold' }}>Credit (In) ₹</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold' }}>Debit (Out) ₹</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: '#c8e6c9' }}>Balance ₹</TableCell>
                 </TableRow>
-                <TableRow>
-                  <TableCell colSpan={7} align="right"><strong>Closing Balance</strong></TableCell>
-                  <TableCell colSpan={2} align="right"><strong>{formatNumber(accountData.totals.balance)}</strong></TableCell>
+              </TableHead>
+              <TableBody>
+                {/* Opening Balance Row */}
+                <TableRow sx={{ bgcolor: '#f9fbe7' }}>
+                  <TableCell colSpan={3} align="right" sx={{ fontWeight: 'bold' }}>Opening Balance:</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: currentOpeningCredit > 0 ? 'success.main' : 'text.secondary' }}>
+                    {currentOpeningCredit > 0 ? currentOpeningCredit.toFixed(2) : '-'}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: currentOpeningDebit > 0 ? 'error.main' : 'text.secondary' }}>
+                    {currentOpeningDebit > 0 ? currentOpeningDebit.toFixed(2) : '-'}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: currentNetOpening < 0 ? 'error.main' : 'text.primary' }}>
+                    {currentNetOpening.toFixed(2)}
+                  </TableCell>
+                </TableRow>
+
+                {statementTxns.length > 0 ? (
+                  statementTxns.map((txn) => (
+                    <TableRow key={txn.id} hover>
+                      <TableCell>{txn.date}</TableCell>
+                      <TableCell>
+                        <Typography fontWeight="500">{txn.party}</Typography>
+                        {txn.ref && <Typography variant="caption" color="text.secondary">Ref: {txn.ref}</Typography>}
+                      </TableCell>
+                      <TableCell>
+                        <Chip 
+                          size="small" 
+                          label={txn.type} 
+                          color={txn.credit > 0 ? "success" : "warning"} 
+                          variant="outlined"
+                        />
+                      </TableCell>
+                      <TableCell align="right" sx={{ color: 'success.main', fontWeight: txn.credit > 0 ? 'bold' : 'normal' }}>
+                        {txn.credit > 0 ? txn.credit.toFixed(2) : '-'}
+                      </TableCell>
+                      <TableCell align="right" sx={{ color: 'error.main', fontWeight: txn.debit > 0 ? 'bold' : 'normal' }}>
+                        {txn.debit > 0 ? txn.debit.toFixed(2) : '-'}
+                      </TableCell>
+                      <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: '#f1f8e9' }}>
+                        {txn.balance.toFixed(2)}
+                      </TableCell>
+                    </TableRow>
+                  ))
+                ) : (
+                  <TableRow>
+                    <TableCell colSpan={6} align="center" sx={{ py: 4 }}>
+                      No transactions found for this bank account.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+              {/* ─── TOTALS FOOTER ─── */}
+              <TableBody>
+                <TableRow sx={{ bgcolor: '#e3f2fd' }}>
+                  <TableCell colSpan={3} align="right" sx={{ fontWeight: 'bold', fontSize: '1rem' }}>Overall Totals:</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: 'success.main', fontSize: '1.1rem' }}>
+                    ₹{totalCredit.toFixed(2)}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: 'error.main', fontSize: '1.1rem' }}>
+                    ₹{totalDebit.toFixed(2)}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: 'primary.main', fontSize: '1.1rem', bgcolor: '#bbdefb' }}>
+                    ₹{(currentNetOpening + totalCredit - totalDebit).toFixed(2)}
+                  </TableCell>
                 </TableRow>
               </TableBody>
             </Table>
           </TableContainer>
-        </>
-      )}
-      
-      {/* Add/Edit Transaction Dialog */}
-      <Dialog open={openDialog} onClose={() => {
-        setOpenDialog(false);
-        setEditingTransaction(null);
-        resetTransactionForm();
-      }}>
-        <DialogTitle>
-          {editingTransaction ? 'Edit Transaction' : 
-           newTransaction.type === 'receipt' ? 'Add New Receipt' : 
-           newTransaction.type === 'payment' ? 'Add New Payment' : 
-           'Add New Cancellation'}
+        ) : null}
+      </Paper>
+
+      {/* Add / Edit Dialog */}
+      <Dialog open={openDialog} onClose={handleCloseDialog} maxWidth="sm" fullWidth>
+        <DialogTitle sx={{ fontWeight: 'bold' }}>
+          {editingId ? 'Edit Bank Details' : 'Add New Bank'}
         </DialogTitle>
-        <DialogContent>
-          <DatePickerInput
-            label="Date"
-            value={newTransaction.date}
-            onChange={(e) => setNewTransaction({...newTransaction, date: e.target.value})}
-          />
-          
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <TextField
-              margin="dense"
-              label="Reference Number"
-              type="text"
-              fullWidth
-              variant="standard"
-              value={newTransaction.reference}
-              onChange={(e) => setNewTransaction({...newTransaction, reference: e.target.value})}
-            />
-            <Tooltip title="Fetch details by reference">
-              <IconButton 
-                onClick={() => fetchTransactionDetails(newTransaction.reference, newTransaction.type)}
-                disabled={!newTransaction.reference}
-              >
-                <Search />
-              </IconButton>
-            </Tooltip>
-          </Box>
-          
-          <TextField
-            margin="dense"
-            label="Name"
-            type="text"
-            fullWidth
-            variant="standard"
-            value={newTransaction.name}
-            onChange={(e) => setNewTransaction({...newTransaction, name: e.target.value})}
-          />
-          
-          <TextField
-            margin="dense"
-            label="Amount"
-            type="number"
-            fullWidth
-            variant="standard"
-            value={newTransaction.amount}
-            onChange={handleAmountChange}
-          />
-          
-          {newTransaction.type === 'receipt' && (
-            <>
+        <DialogContent dividers>
+          <Grid container spacing={3} sx={{ mt: 0.5 }}>
+            <Grid size={{ xs: 12 }}>
               <TextField
-                margin="dense"
-                label="Bill Amount"
-                type="number"
                 fullWidth
-                variant="standard"
-                value={newTransaction.bill}
-                onChange={handleBillChange}
+                label="Bank Name *"
+                name="bankName"
+                value={formData.bankName}
+                onChange={handleInputChange}
+                placeholder="e.g. SBI Bank, HDFC Bank"
+                sx={inputStyle}
+                autoFocus
               />
+            </Grid>
+            <Grid size={{ xs: 12 }}>
               <TextField
-                margin="dense"
-                label="Earning"
-                type="number"
                 fullWidth
-                variant="standard"
-                value={newTransaction.earning}
-                InputProps={{
-                  readOnly: true,
-                }}
+                label="Account Number *"
+                name="accountNumber"
+                value={formData.accountNumber}
+                onChange={handleInputChange}
+                placeholder="Enter full account number"
+                sx={inputStyle}
               />
-            </>
-          )}
+            </Grid>
+            
+            {/* Split Opening Balance */}
+            <Grid size={{ xs: 6 }}>
+              <TextField
+                fullWidth
+                type="number"
+                label="Opening Credit (₹)"
+                name="openingCredit"
+                value={formData.openingCredit}
+                onChange={handleInputChange}
+                placeholder="0.00"
+                helperText="Positive balance"
+                sx={inputStyle}
+                inputProps={{ step: '0.01', min: '0' }}
+              />
+            </Grid>
+            <Grid size={{ xs: 6 }}>
+              <TextField
+                fullWidth
+                type="number"
+                label="Opening Debit (₹)"
+                name="openingDebit"
+                value={formData.openingDebit}
+                onChange={handleInputChange}
+                placeholder="0.00"
+                helperText="Overdraft / negative balance"
+                sx={inputStyle}
+                inputProps={{ step: '0.01', min: '0' }}
+              />
+            </Grid>
+          </Grid>
         </DialogContent>
-        <DialogActions>
-          <Button onClick={() => {
-            setOpenDialog(false);
-            setEditingTransaction(null);
-            resetTransactionForm();
-          }}>Cancel</Button>
-          <Button onClick={editingTransaction ? handleUpdateTransaction : handleAddTransaction}>
-            {editingTransaction ? 'Update' : 'Add'}
+        <DialogActions sx={{ p: 2 }}>
+          <Button onClick={handleCloseDialog} color="inherit">Cancel</Button>
+          <Button onClick={handleSave} variant="contained" sx={{ bgcolor: '#1976d2' }}>
+            {editingId ? 'Update Bank' : 'Save Bank'}
           </Button>
         </DialogActions>
       </Dialog>
-
-      {/* Date Range Selection Dialog */}
-      <Dialog open={openDateRangeDialog} onClose={() => setOpenDateRangeDialog(false)}>
-        <DialogTitle>Select Date Range for Export</DialogTitle>
-        <DialogContent>
-          <Box sx={{ display: 'flex', gap: 2, my: 2 }}>
-            <DatePickerInput
-              label="Start Date"
-              value={dateRange.startDate}
-              onChange={(e) => setDateRange({...dateRange, startDate: e.target.value})}
-            />
-            <DatePickerInput
-              label="End Date"
-              value={dateRange.endDate}
-              onChange={(e) => setDateRange({...dateRange, endDate: e.target.value})}
-            />
-          </Box>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setOpenDateRangeDialog(false)}>Cancel</Button>
-          <Button 
-            onClick={handleGenerateWithDateRange}
-            disabled={!dateRange.startDate || !dateRange.endDate}
-          >
-            Generate PDF
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      {/* Filter Dialog */}
-      <Dialog open={openFilterDialog} onClose={() => setOpenFilterDialog(false)}>
-        <DialogTitle>Filter Transactions</DialogTitle>
-        <DialogContent>
-          <TextField
-            margin="dense"
-            label="Reference Number"
-            type="text"
-            fullWidth
-            variant="standard"
-            value={filters.reference}
-            onChange={(e) => setFilters({...filters, reference: e.target.value})}
-          />
-          
-          <FormControl fullWidth margin="dense" variant="standard">
-            <InputLabel>Transaction Type</InputLabel>
-            <Select
-              value={filters.type}
-              onChange={(e) => setFilters({...filters, type: e.target.value})}
-            >
-              <MenuItem value="">All Types</MenuItem>
-              <MenuItem value="receipt">Receipt</MenuItem>
-              <MenuItem value="payment">Payment</MenuItem>
-              <MenuItem value="cancellation">Cancellation</MenuItem>
-            </Select>
-          </FormControl>
-          
-          <Box sx={{ display: 'flex', gap: 2, my: 2 }}>
-            <DatePickerInput
-              label="Start Date"
-              value={filters.startDate}
-              onChange={(e) => setFilters({...filters, startDate: e.target.value})}
-            />
-            <DatePickerInput
-              label="End Date"
-              value={filters.endDate}
-              onChange={(e) => setFilters({...filters, endDate: e.target.value})}
-            />
-          </Box>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setOpenFilterDialog(false)}>Cancel</Button>
-          <Button onClick={applyFilters}>Apply Filters</Button>
-        </DialogActions>
-      </Dialog>
-    </Container>
+    </Box>
   );
 };
 
-export default BankLedger;
+export default BankManagement;

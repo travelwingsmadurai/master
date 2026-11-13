@@ -11,7 +11,7 @@ import {
   TableCell, TableContainer, TableHead, TableRow, Paper, FormControl, 
   Select, MenuItem, IconButton, Alert, CircularProgress,
   Dialog, DialogTitle, DialogContent, DialogActions,
-  Typography, Grid, Avatar, Divider, Tooltip
+  Typography, Grid, Avatar, Divider, Tooltip, Autocomplete
 } from '@mui/material';
 import { 
   PictureAsPdf as PictureAsPdfIcon, 
@@ -108,6 +108,7 @@ const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
             <td style={{ padding: '10px', border: '1px solid #ddd' }}>
                Received via {receipt.paymentMode}
               {receipt.paymentName ? ` (Ref: ${receipt.paymentName})` : ''}
+              {receipt.accountNumber ? ` [A/C: ****${receipt.accountNumber.slice(-4)}]` : ''}
             </td>
             <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>
               {parseFloat(receipt.amount || 0).toFixed(2)}
@@ -123,8 +124,6 @@ const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
           </tr>
         </tfoot>
       </table>
-
-
 
       <div style={{ margin: '20px 0' }}>
         <p><strong>Amount in Words:</strong> {numberToWords(parseFloat(receipt.amount || 0))}</p>
@@ -171,7 +170,9 @@ const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
 const Receipt = () => {
   const [customers, setCustomers] = useState([]);
   const [receipts, setReceipts] = useState([]);
+  const [banks, setBanks] = useState([]); // <-- NEW: Dynamic banks state
   const [selectedCustomer, setSelectedCustomer] = useState(null);
+  
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [editingId, setEditingId] = useState(null);
@@ -205,6 +206,7 @@ const Receipt = () => {
   const [formData, setFormData] = useState({
     customerId: '', amount: '', date: format(new Date(), 'yyyy-MM-dd'),
     receiptNo: '', paymentMode: 'Cash', paymentName: '',
+    bankId: '', bankName: '', accountNumber: '', // <-- NEW: Bank fields
     docName: '', docUrl: '', docPublicId: '', docResourceType: ''
   });
 
@@ -247,12 +249,15 @@ const Receipt = () => {
     const fetchData = async () => {
       try {
         setLoading(true);
-        const [customersData, receiptsData] = await Promise.all([
+        // Fetch customers, receipts, and banks
+        const [customersData, receiptsData, banksData] = await Promise.all([
           getDocs(customersCollectionRef),
-          getDocs(receiptsCollectionRef)
+          getDocs(receiptsCollectionRef),
+          getDocs(collection(db, 'banks')) // <-- Fetch dynamic banks
         ]);
         
         setCustomers(customersData.docs.map(doc => ({ ...doc.data(), id: doc.id })));
+        setBanks(banksData.docs.map(doc => ({ id: doc.id, ...doc.data() }))); // <-- Set banks
         
         const sorted = receiptsData.docs.map(doc => ({ 
           ...doc.data(), id: doc.id, amount: parseFloat(doc.data().amount) || 0
@@ -269,18 +274,48 @@ const Receipt = () => {
     fetchData();
   }, []);
 
-  const handleCustomerChange = (e) => {
-    const customerId = e.target.value;
-    setSelectedCustomer(customers.find(c => c.id === customerId) || null);
-    setFormData({ ...formData, customerId });
+  // Handle Autocomplete Customer Selection
+  const handleCustomerSelect = (value) => {
+    setSelectedCustomer(value || null);
+    setFormData(prev => ({ ...prev, customerId: value?.id || '' }));
   };
 
-  const handleChange = (e) => setFormData({ ...formData, [e.target.name]: e.target.value });
+  // Handle form changes (including dynamic bank selection)
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+    
+    if (name === 'paymentMode') {
+      // Find if the selected value matches a dynamic bank
+      const selectedBank = banks.find(b => b.bankName === value);
+      
+      if (selectedBank) {
+        setFormData(prev => ({ 
+          ...prev, 
+          paymentMode: value, 
+          bankId: selectedBank.id, 
+          bankName: selectedBank.bankName, 
+          accountNumber: selectedBank.accountNumber 
+        }));
+      } else {
+        // Standard modes (Cash, Cheque, UPI, etc.) clear bank details
+        setFormData(prev => ({ 
+          ...prev, 
+          paymentMode: value, 
+          bankId: '', 
+          bankName: '', 
+          accountNumber: '' 
+        }));
+      }
+    } else {
+      setFormData(prev => ({ ...prev, [name]: value }));
+    }
+  };
 
   const resetForm = (list = receipts) => {
     setFormData({
       customerId: '', amount: '', date: format(new Date(), 'yyyy-MM-dd'),
       receiptNo: generateReceiptNo(list), paymentMode: 'Cash', paymentName: '',
+      bankId: '', bankName: '', accountNumber: '',
       docName: '', docUrl: '', docPublicId: '', docResourceType: ''
     });
     setSelectedCustomer(null);
@@ -288,7 +323,7 @@ const Receipt = () => {
     setError(null);
   };
 
-  // ── Cloudinary receipt document upload (same helper/configuration as Invoice.js) ──
+  // ── Cloudinary receipt document upload ──
   const handleDocUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -361,8 +396,7 @@ const Receipt = () => {
         isActive: true
       };
       setCustomers(prev => [...prev, created]);
-      setSelectedCustomer(created);
-      setFormData(prev => ({ ...prev, customerId: docRef.id }));
+      handleCustomerSelect(created);
       setNewCustomer({ name: '', phone: '', email: '' });
       setCustomerDialogOpen(false);
       setError({ message: 'Customer added successfully!', severity: 'success' });
@@ -468,6 +502,7 @@ const Receipt = () => {
     setSavingReceipt(true);
     try {
       const now = new Date().toISOString();
+      // formData already contains bankId, bankName, and accountNumber which get saved here
       const receiptData = {
         ...formData,
         customerName: selectedCustomer?.name || '',
@@ -525,6 +560,7 @@ const Receipt = () => {
     setFormData({
       customerId: receipt.customerId, amount: receipt.amount.toString(), date: receipt.date,
       receiptNo: receipt.receiptNo, paymentMode: receipt.paymentMode || 'Cash', paymentName: receipt.paymentName || '',
+      bankId: receipt.bankId || '', bankName: receipt.bankName || '', accountNumber: receipt.accountNumber || '', // <-- Populate Bank info
       docName: receipt.docName || '', docUrl: receipt.docUrl || '',
       docPublicId: receipt.docPublicId || '', docResourceType: receipt.docResourceType || ''
     });
@@ -566,6 +602,7 @@ const Receipt = () => {
       amount: formData.amount || 0,
       paymentMode: formData.paymentMode,
       paymentName: formData.paymentName,
+      accountNumber: formData.accountNumber || '', // <-- Include bank info in print
       docName: formData.docName || '',
       docUrl: formData.docUrl || '',
       docPublicId: formData.docPublicId || '',
@@ -598,12 +635,18 @@ const Receipt = () => {
       doc.setFontSize(14); doc.setFont('helvetica', 'bold');
       doc.text('RECEIPT', pageWidth / 2, 49, { align: 'center' });
       let y = 59;
+      
+      let modeText = receipt.paymentMode || 'Cash';
+      if (receipt.accountNumber) {
+        modeText += ` [A/C: ****${receipt.accountNumber.slice(-4)}]`;
+      }
+
       const rows = [
         ['Receipt No:', receipt.receiptNo], 
         ['Date:', receipt.date],
         ['Customer Name:', receipt.customerName], 
         ['Amount (₹):', parseFloat(receipt.amount).toFixed(2)],
-        ['Payment Mode:', receipt.paymentMode || 'Cash']
+        ['Payment Mode:', modeText]
       ];
       if (receipt.paymentName) rows.push(['Reference:', receipt.paymentName]);
 
@@ -816,14 +859,46 @@ const Receipt = () => {
               </Typography>
               <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <FormControl fullWidth sx={inputStyle} required>
-                    <Select name="customerId" value={formData.customerId} onChange={handleCustomerChange} displayEmpty disabled={loading}>
-                      <MenuItem value="" disabled><em>Select a customer</em></MenuItem>
-                      {customers.filter(c => c.isActive !== false || c.id === formData.customerId).map(c => (
-                        <MenuItem key={c.id} value={c.id}>{c.name} {c.isActive === false ? '[Inactive]' : ''}</MenuItem>
-                      ))}
-                    </Select>
-                  </FormControl>
+                  <Autocomplete
+                    options={customers.filter(c => c.isActive !== false || c.id === formData.customerId)}
+                    getOptionLabel={(c) => c?.name || ''}
+                    value={selectedCustomer}
+                    onChange={(_, value) => handleCustomerSelect(value)}
+                    isOptionEqualToValue={(a, b) => a?.id === b?.id}
+                    filterOptions={(options, { inputValue }) => {
+                      const term = inputValue.trim().toLowerCase();
+                      if (!term) return options;
+                      return options.filter(c =>
+                        (c.name || '').toLowerCase().includes(term) ||
+                        (c.phone || '').toLowerCase().includes(term) ||
+                        (c.email || '').toLowerCase().includes(term)
+                      );
+                    }}
+                    noOptionsText="No customers found"
+                    disabled={loading}
+                    renderOption={(props, option) => (
+                      <li {...props} key={option.id}>
+                        <Box>
+                          <Typography variant="body2" fontWeight="500">
+                            {option.name}{option.isActive === false ? ' — Inactive' : ''}
+                          </Typography>
+                          {option.phone && (
+                            <Typography variant="caption" color="text.secondary" display="block">
+                              {option.phone}
+                            </Typography>
+                          )}
+                        </Box>
+                      </li>
+                    )}
+                    renderInput={(params) => (
+                      <TextField
+                        {...params}
+                        placeholder="Search customer by name / phone / email"
+                        required
+                        sx={inputStyle}
+                      />
+                    )}
+                  />
                 </Box>
                 <Button variant="contained" onClick={() => setCustomerDialogOpen(true)} sx={addBtnStyle}>
                   + Add
@@ -853,13 +928,27 @@ const Receipt = () => {
               <TextField name="amount" type="number" value={formData.amount} onChange={handleChange} fullWidth placeholder="0.00" sx={inputStyle} inputProps={{ min: 0.01, step: 0.01 }} disabled={loading} required />
             </Grid>
 
+            {/* ─── DYNAMIC PAYMENT MODE DROPDOWN ─── */}
             <Grid size={{ xs: 12, md: 6, lg: 4 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <Payment fontSize="small" color="info" /> Payment Mode *
               </Typography>
               <FormControl fullWidth sx={inputStyle} required>
                 <Select name="paymentMode" value={formData.paymentMode} onChange={handleChange} disabled={loading}>
-                  {['Cash', 'Cheque', 'SBI Bank', 'UPI', 'Credit Card', 'Debit Card'].map(m => <MenuItem key={m} value={m}>{m}</MenuItem>)}
+                  
+                  {/* Standard Modes */}
+                  <MenuItem value="Cash">Cash</MenuItem>
+                  <MenuItem value="Cheque">Cheque</MenuItem>
+                  <MenuItem value="UPI">UPI</MenuItem>
+                  <MenuItem value="Credit Card">Credit Card</MenuItem>
+                  <MenuItem value="Debit Card">Debit Card</MenuItem>
+                  
+                  {/* Dynamically Loaded Banks */}
+                  {banks.map(b => (
+                    <MenuItem key={b.id} value={b.bankName}>
+                      {b.bankName} {b.accountNumber ? `(****${b.accountNumber.slice(-4)})` : ''}
+                    </MenuItem>
+                  ))}
                 </Select>
               </FormControl>
             </Grid>
@@ -992,7 +1081,14 @@ const Receipt = () => {
                   <TableCell><Typography fontWeight="500">{r.receiptNo}</Typography></TableCell>
                   <TableCell>{r.customerName}</TableCell>
                   <TableCell>{r.date}</TableCell>
-                  <TableCell>{r.paymentMode}</TableCell>
+                  <TableCell>
+                    {r.paymentMode}
+                    {r.accountNumber && (
+                      <Typography variant="caption" display="block" color="text.secondary">
+                        ****{r.accountNumber.slice(-4)}
+                      </Typography>
+                    )}
+                  </TableCell>
                   <TableCell align="right" sx={{ fontWeight: 'bold' }}>{r.amount.toFixed(2)}</TableCell>
                   <TableCell>
                     {r.docUrl ? (

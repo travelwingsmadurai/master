@@ -12,12 +12,12 @@ import {
   TableCell, TableContainer, TableHead, TableRow, Paper, Select,
   MenuItem, FormControl, Grid, CircularProgress, Alert,
   Dialog, DialogTitle, DialogContent, DialogActions,
-  IconButton, Chip, Avatar, Divider, Tooltip
+  IconButton, Chip, Avatar, Divider, Tooltip, Autocomplete
 } from '@mui/material';
 import {
   Print, PictureAsPdf, Edit, Delete, PersonAdd, Person, Add,
   Receipt, CalendarToday, Flight, AttachMoney, Business, Group, Clear,
-  Search as SearchIcon, CloudUpload, Download // Changed Description to Download
+  Search as SearchIcon, CloudUpload, Download
 } from '@mui/icons-material';
 
 // ──────────────────────────── Helpers ────────────────────────────
@@ -99,6 +99,10 @@ const PrintableInvoice = React.forwardRef(({ invoice }, ref) => {
   if (!invoice) return null;
   const items = getDisplayItems(invoice);
 
+  const total = parseFloat(invoice.totalAmount) || 0;
+  const advance = parseFloat(invoice.advanceAmount) || 0;
+  const balance = total - advance;
+
   return (
     <div
       id="printable-invoice"
@@ -172,20 +176,24 @@ const PrintableInvoice = React.forwardRef(({ invoice }, ref) => {
               </td>
             </tr>
           ))}
-          {parseFloat(invoice.handlingCharge || 0) > 0 && (
-            <tr>
-              <td style={{ padding: '10px', border: '1px solid #ddd' }}>Handling Charge</td>
-              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>
-                {fmtINR(invoice.handlingCharge)}
-              </td>
-            </tr>
-          )}
         </tbody>
         <tfoot>
           <tr>
             <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd' }}>Total:</td>
             <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd' }}>
-              ₹{fmtINR(invoice.totalAmount)}
+              ₹{fmtINR(total)}
+            </td>
+          </tr>
+          <tr>
+            <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>Advance Amount Received:</td>
+            <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>
+              ₹{fmtINR(advance)}
+            </td>
+          </tr>
+          <tr>
+            <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd', color: '#b71c1c' }}>Balance Due:</td>
+            <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd', color: '#b71c1c' }}>
+              ₹{fmtINR(balance)}
             </td>
           </tr>
         </tfoot>
@@ -242,11 +250,11 @@ const Invoice = () => {
     staffId: '',
     supplierId: '',
     date: format(new Date(), 'yyyy-MM-dd'),
-    handlingCharge: '',
+    advanceAmount: '',
     airlineName: '',
     passengers: [],
     additionalItems: [],
-    docData: '', // Legacy Base64 attachment support
+    docData: '',
     docName: '',
     docUrl: '',
     docPublicId: '',
@@ -341,10 +349,11 @@ const Invoice = () => {
     const itemsSellingTotal = items.reduce((s, i) => s + (parseFloat(i.sellingAmount) || 0), 0);
     const itemsProviderTotal = items.reduce((s, i) => s + (parseFloat(i.providerCost) || 0), 0);
     const additionalTotal = formData.additionalItems.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    const handling = parseFloat(formData.handlingCharge) || 0;
-    const invoiceTotal = itemsSellingTotal + handling + additionalTotal;
-    return { itemsSellingTotal, itemsProviderTotal, additionalTotal, handling, invoiceTotal };
-  }, [items, formData.additionalItems, formData.handlingCharge]);
+    const invoiceTotal = itemsSellingTotal + additionalTotal; 
+    const advance = Math.max(0, parseFloat(formData.advanceAmount) || 0);
+    const balance = invoiceTotal - advance;
+    return { itemsSellingTotal, itemsProviderTotal, additionalTotal, invoiceTotal, advance, balance };
+  }, [items, formData.additionalItems, formData.advanceAmount]);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -383,11 +392,11 @@ const Invoice = () => {
     );
   }, [invoices, searchTerm]);
 
-  const handleCustomerChange = (e) => {
-    const customerId = e.target.value;
-    setSelectedCustomer(customers.find(c => c.id === customerId) || null);
-    setFormData({ ...formData, customerId });
+  const handleCustomerSelect = (value) => {
+    setSelectedCustomer(value || null);
+    setFormData(prev => ({ ...prev, customerId: value?.id || '' }));
   };
+
   const handleStaffChange = (e) => {
     const staffId = e.target.value;
     setSelectedStaff(staffMembers.find(s => s.id === staffId) || null);
@@ -402,10 +411,21 @@ const Invoice = () => {
       airlineName: supplier?.name || prev.airlineName
     }));
   };
+  
   const handleHeaderChange = (e) => {
     const { name, value } = e.target;
+    
+    // Allow typing decimal points smoothly without auto-formatting to zero immediately
+    if (name === 'advanceAmount') {
+      if (value === '' || /^\d*\.?\d*$/.test(value)) {
+        setFormData(prev => ({ ...prev, advanceAmount: value }));
+      }
+      return;
+    }
+    
     setFormData(prev => ({ ...prev, [name]: value }));
   };
+
   const handlePassengerChange = (e) => {
     const { name, value } = e.target;
     setPassengerForm(prev => ({ ...prev, [name]: value }));
@@ -468,7 +488,6 @@ const Invoice = () => {
     }));
   };
 
-  // ── Quick-add Customer ──
   const handleSaveNewCustomer = async () => {
     if (!newCustomer.name.trim()) return;
     try {
@@ -487,8 +506,7 @@ const Invoice = () => {
         isActive: true
       };
       setCustomers(prev => [...prev, created]);
-      setSelectedCustomer(created);
-      setFormData(prev => ({ ...prev, customerId: docRef.id }));
+      handleCustomerSelect(created);
       setNewCustomer({ name: '', phone: '', email: '' });
       setCustomerDialogOpen(false);
       setError({ message: 'Customer added successfully!', severity: 'success' });
@@ -498,7 +516,6 @@ const Invoice = () => {
     }
   };
 
-  // ── Quick-add Supplier ──
   const handleSaveNewSupplier = async () => {
     if (!newSupplier.name.trim()) return;
     try {
@@ -531,7 +548,6 @@ const Invoice = () => {
     }
   };
 
-  // ── Cloudinary document upload ──
   const handleDocUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -575,7 +591,6 @@ const Invoice = () => {
     }
   };
 
-  // ── Download/open invoice attachment ──
   const downloadDocument = (docUrl, docName, legacyDocData) => {
     if (docUrl) {
       const link = document.createElement('a');
@@ -589,7 +604,6 @@ const Invoice = () => {
       return;
     }
 
-    // Support older invoices that still contain Base64 attachments.
     if (legacyDocData) {
       const link = document.createElement('a');
       link.href = legacyDocData;
@@ -604,7 +618,8 @@ const Invoice = () => {
     setFormData({
       customerId: '', staffId: '', supplierId: '',
       date: format(new Date(), 'yyyy-MM-dd'),
-      handlingCharge: '', airlineName: '', passengers: [], additionalItems: [],
+      advanceAmount: '', airlineName: '',
+      passengers: [], additionalItems: [],
       docData: '', docName: '', docUrl: '', docPublicId: '', docResourceType: ''
     });
     setItems([emptyItem()]);
@@ -650,8 +665,14 @@ const Invoice = () => {
     const itemsSellingTotal = cleanItems.reduce((s, i) => s + i.sellingAmount, 0);
     const itemsProviderTotal = cleanItems.reduce((s, i) => s + i.providerCost, 0);
     const additionalTotal = formData.additionalItems.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    const handling = parseFloat(formData.handlingCharge) || 0;
-    const invoiceTotal = itemsSellingTotal + handling + additionalTotal;
+    const invoiceTotal = itemsSellingTotal + additionalTotal;
+
+    const advance = Math.max(0, parseFloat(formData.advanceAmount) || 0);
+    if (advance > invoiceTotal) {
+      setError('Advance amount cannot exceed the invoice total.');
+      return;
+    }
+    const balance = invoiceTotal - advance;
 
     setLoading(true);
     try {
@@ -666,7 +687,8 @@ const Invoice = () => {
         airlineName: formData.airlineName || '',
         date: formData.date,
         invoiceNumber: editing ? currentInvoice.invoiceNumber : nextInvoiceNumber,
-        handlingCharge: handling,
+        advanceAmount: Number(advance.toFixed(2)),
+        balanceAmount: Number(balance.toFixed(2)),
         additionalItems: formData.additionalItems,
         passengers: formData.passengers,
         items: cleanItems,
@@ -679,7 +701,6 @@ const Invoice = () => {
         status: editing ? (currentInvoice.status || 'active') : 'active',
         createdAt: editing ? (currentInvoice.createdAt || nowISO) : nowISO,
         updatedAt: nowISO,
-        // Keep legacy Base64 data for existing attachments; new uploads use Cloudinary.
         docData: formData.docData || '',
         docName: formData.docName || '',
         docUrl: formData.docUrl || '',
@@ -715,7 +736,7 @@ const Invoice = () => {
       staffId: inv.staffId || '',
       supplierId: inv.supplierId || '',
       date: inv.date || format(new Date(), 'yyyy-MM-dd'),
-      handlingCharge: inv.handlingCharge != null ? String(inv.handlingCharge) : '',
+      advanceAmount: inv.advanceAmount != null ? String(inv.advanceAmount) : '',
       airlineName: inv.airlineName || '',
       passengers: Array.isArray(inv.passengers) ? inv.passengers : [],
       additionalItems: Array.isArray(inv.additionalItems) ? inv.additionalItems : [],
@@ -781,8 +802,10 @@ const Invoice = () => {
 
     const itemsSellingTotal = cleanItems.reduce((s, i) => s + i.sellingAmount, 0);
     const additionalTotal = formData.additionalItems.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    const handling = parseFloat(formData.handlingCharge) || 0;
-    const invoiceTotal = itemsSellingTotal + handling + additionalTotal;
+    const invoiceTotal = itemsSellingTotal + additionalTotal;
+
+    const advance = Math.max(0, parseFloat(formData.advanceAmount) || 0);
+    const balance = invoiceTotal - advance;
 
     return {
       id: editing ? currentInvoice?.id : 'preview',
@@ -795,7 +818,8 @@ const Invoice = () => {
       supplierId: formData.supplierId || '',
       airlineName: formData.airlineName || '',
       date: formData.date,
-      handlingCharge: handling,
+      advanceAmount: advance,
+      balanceAmount: balance,
       additionalItems: formData.additionalItems,
       passengers: formData.passengers,
       items: cleanItems,
@@ -861,10 +885,14 @@ const Invoice = () => {
       (inv.additionalItems || []).forEach(it => {
         tableData.push([it.description, parseFloat(it.amount || 0).toFixed(2)]);
       });
-      if (parseFloat(inv.handlingCharge || 0) > 0) {
-        tableData.push(['Handling Charge', parseFloat(inv.handlingCharge).toFixed(2)]);
-      }
-      tableData.push(['Total', parseFloat(inv.totalAmount || 0).toFixed(2)]);
+
+      const total = parseFloat(inv.totalAmount || 0);
+      const advance = parseFloat(inv.advanceAmount || 0);
+      const balance = total - advance;
+
+      tableData.push(['Total', total.toFixed(2)]);
+      tableData.push(['Advance Amount Received', advance.toFixed(2)]);
+      tableData.push(['Balance Due', balance.toFixed(2)]);
 
       const startY = currentY + 10;
       pdf.autoTable({
@@ -873,21 +901,33 @@ const Invoice = () => {
         body: tableData,
         headStyles: { fillColor: [25, 118, 210], textColor: 255, fontStyle: 'bold' },
         columnStyles: { 1: { halign: 'right' } },
-        margin: { left: 15 }
+        margin: { left: 15 },
+        didParseCell: (data) => {
+          const cellText = String(data.cell.raw || '');
+          if (data.section === 'body') {
+            if (cellText === 'Total' || cellText === 'Balance Due') {
+              data.cell.styles.fontStyle = 'bold';
+            }
+            if (cellText === 'Balance Due') {
+              data.cell.styles.textColor = [183, 28, 28];
+            }
+          }
+        }
       });
 
-      const finalY = pdf.lastAutoTable.finalY + 15;
+      const finalY = pdf.lastAutoTable.finalY + 10;
 
       pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(11);
       pdf.text(`Amount in Words: ${numberToWords(inv.totalAmount)}`, 20, finalY);
 
       pdf.setFont('helvetica', 'italic');
       pdf.setFontSize(9);
-      pdf.text('*(Bank Transfer Subject to Realisation)*', 20, finalY + 10);
+      pdf.text('*(Bank Transfer Subject to Realisation)*', 20, finalY + 8);
 
       pdf.setFont('helvetica', 'normal');
       pdf.setFontSize(10);
-      const bankY = finalY + 18;
+      const bankY = finalY + 16;
       pdf.text('AC No        : 42719516722', 20, bankY);
       pdf.text('AC Name      : Travel wings', 20, bankY + 5);
       pdf.text('Bank         : SBI Bank', 20, bankY + 10);
@@ -1006,13 +1046,13 @@ const Invoice = () => {
       '& fieldset': { borderColor: '#e0e0e0' },
       '&:hover fieldset': { borderColor: '#1976d2' },
     },
-    // Hide the browser's up/down spinner arrows in numeric amount fields.
+    // forcefully remove spinners
+    '& input[type=number]::-webkit-outer-spin-button, & input[type=number]::-webkit-inner-spin-button': {
+      WebkitAppearance: 'none',
+      margin: 0
+    },
     '& input[type=number]': {
       MozAppearance: 'textfield',
-      '&::-webkit-outer-spin-button, &::-webkit-inner-spin-button': {
-        WebkitAppearance: 'none',
-        margin: 0
-      }
     }
   };
 
@@ -1082,16 +1122,45 @@ const Invoice = () => {
               </Typography>
               <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <FormControl fullWidth sx={inputStyle} required>
-                    <Select name="customerId" value={formData.customerId} onChange={handleCustomerChange} displayEmpty>
-                      <MenuItem value="" disabled><em>Select a customer</em></MenuItem>
-                      {activeCustomers.map(c => (
-                        <MenuItem key={c.id} value={c.id}>
-                          {c.name}{c.phone ? ` (${c.phone})` : ''}{c.isActive === false ? ' — Inactive' : ''}
-                        </MenuItem>
-                      ))}
-                    </Select>
-                  </FormControl>
+                  <Autocomplete
+                    options={activeCustomers}
+                    getOptionLabel={(c) => c?.name || ''}
+                    value={selectedCustomer}
+                    onChange={(_, value) => handleCustomerSelect(value)}
+                    isOptionEqualToValue={(a, b) => a?.id === b?.id}
+                    filterOptions={(options, { inputValue }) => {
+                      const term = inputValue.trim().toLowerCase();
+                      if (!term) return options;
+                      return options.filter(c =>
+                        (c.name || '').toLowerCase().includes(term) ||
+                        (c.phone || '').toLowerCase().includes(term) ||
+                        (c.email || '').toLowerCase().includes(term)
+                      );
+                    }}
+                    noOptionsText="No customers found"
+                    renderOption={(props, option) => (
+                      <li {...props}>
+                        <Box>
+                          <Typography variant="body2" fontWeight="500">
+                            {option.name}{option.isActive === false ? ' — Inactive' : ''}
+                          </Typography>
+                          {option.phone && (
+                            <Typography variant="caption" color="text.secondary" display="block">
+                              {option.phone}
+                            </Typography>
+                          )}
+                        </Box>
+                      </li>
+                    )}
+                    renderInput={(params) => (
+                      <TextField
+                        {...params}
+                        placeholder="Search customer by name / phone / email"
+                        required
+                        sx={inputStyle}
+                      />
+                    )}
+                  />
                 </Box>
                 <Button variant="contained" onClick={() => setCustomerDialogOpen(true)} sx={addBtnStyle}>
                   + Add
@@ -1154,9 +1223,19 @@ const Invoice = () => {
 
             <Grid size={{ xs: 12, md: 6, lg: 4 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                <AttachMoney fontSize="small" color="error" /> Handling Charge (₹)
+                <AttachMoney fontSize="small" color="warning" /> Advance Amount (₹)
               </Typography>
-              <TextField name="handlingCharge" type="number" value={formData.handlingCharge} onChange={handleHeaderChange} fullWidth placeholder="0.00" sx={inputStyle} inputProps={{ min: 0, step: 0.01 }} />
+              <TextField
+                name="advanceAmount"
+                type="number"
+                value={formData.advanceAmount}
+                onChange={handleHeaderChange}
+                fullWidth
+                placeholder="0.00"
+                sx={inputStyle} // <--- Uses the globally fixed inputStyle
+                inputProps={{ min: 0, step: 0.01 }}
+                helperText="Optional – must be a positive number. Balance is auto-calculated."
+              />
             </Grid>
           </Grid>
 
@@ -1268,21 +1347,21 @@ const Invoice = () => {
 
           <Paper elevation={0} sx={{ p: 3, mt: 4, backgroundColor: '#f8fafc', borderRadius: 2, border: '1px solid #e0e0e0' }}>
             <Grid container spacing={2}>
-              <Grid size={{ xs: 6, md: 3 }}>
+              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
                 <Typography variant="caption" color="text.secondary">Items Selling</Typography>
                 <Typography variant="subtitle1" fontWeight="bold">₹{fmtINR(totals.itemsSellingTotal)}</Typography>
               </Grid>
-              <Grid size={{ xs: 6, md: 3 }}>
+              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
                 <Typography variant="caption" color="text.secondary">Additional</Typography>
                 <Typography variant="subtitle1" fontWeight="bold">₹{fmtINR(totals.additionalTotal)}</Typography>
               </Grid>
-              <Grid size={{ xs: 6, md: 3 }}>
-                <Typography variant="caption" color="text.secondary">Handling</Typography>
-                <Typography variant="subtitle1" fontWeight="bold">₹{fmtINR(totals.handling)}</Typography>
-              </Grid>
-              <Grid size={{ xs: 6, md: 3 }}>
+              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
                 <Typography variant="caption" color="primary" fontWeight="bold">Invoice Total</Typography>
-                <Typography variant="h5" fontWeight="900" color="primary">₹{fmtINR(totals.invoiceTotal)}</Typography>
+                <Typography variant="h6" fontWeight="900" color="primary">₹{fmtINR(totals.invoiceTotal)}</Typography>
+              </Grid>
+              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
+                <Typography variant="caption" color="error" fontWeight="bold">Balance Due</Typography>
+                <Typography variant="h6" fontWeight="900" color="error.main">₹{fmtINR(totals.balance)}</Typography>
               </Grid>
             </Grid>
           </Paper>
@@ -1307,7 +1386,7 @@ const Invoice = () => {
             >
               {isExporting ? 'Exporting...' : 'Export PDF'}
             </Button>
-            {/* FIXED: Document Upload Button using component="label" */}
+
             <Button 
               variant="outlined" 
               component="label"
@@ -1380,12 +1459,16 @@ const Invoice = () => {
                   <TableCell sx={{ fontWeight: 'bold' }}>Service</TableCell>
                   <TableCell sx={{ fontWeight: 'bold' }} align="center">Items</TableCell>
                   <TableCell sx={{ fontWeight: 'bold' }} align="right">Amount (₹)</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }} align="right">Advance (₹)</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }} align="right">Balance (₹)</TableCell>
                   <TableCell sx={{ fontWeight: 'bold' }}>Actions</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
                 {filteredInvoices.length > 0 ? filteredInvoices.map(inv => {
                   const itemCount = (inv.items && inv.items.length) || inv.ticketCount || 1;
+                  const adv = parseFloat(inv.advanceAmount) || 0;
+                  const bal = (parseFloat(inv.totalAmount) || 0) - adv;
                   return (
                     <TableRow key={inv.id} hover>
                       <TableCell><Typography fontWeight="500">{inv.invoiceNumber}</Typography></TableCell>
@@ -1396,6 +1479,8 @@ const Invoice = () => {
                         <Chip size="small" label={itemCount} color={itemCount > 1 ? 'primary' : 'default'} />
                       </TableCell>
                       <TableCell align="right" sx={{ fontWeight: 'bold' }}>{fmtINR(inv.totalAmount)}</TableCell>
+                      <TableCell align="right" sx={{ color: 'warning.main', fontWeight: 'bold' }}>{fmtINR(adv)}</TableCell>
+                      <TableCell align="right" sx={{ color: bal > 0 ? 'error.main' : 'success.main', fontWeight: 'bold' }}>{fmtINR(bal)}</TableCell>
                       <TableCell>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                           <Tooltip title="Edit Invoice">
@@ -1431,7 +1516,7 @@ const Invoice = () => {
                     </TableRow>
                   );
                 }) : (
-                  <TableRow><TableCell colSpan={7} align="center" sx={{ py: 4 }}>
+                  <TableRow><TableCell colSpan={9} align="center" sx={{ py: 4 }}>
                     {searchTerm ? 'No invoices match your search' : 'No invoices found'}
                   </TableCell></TableRow>
                 )}

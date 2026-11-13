@@ -66,7 +66,9 @@ const EMPTY_FORM = () => ({
   date: format(new Date(), 'yyyy-MM-dd'),
   place: 'Tamilnadu (33)',
   voucherNo: '',
+  bankId: '',
   bankName: '',
+  accountNumber: '',
   paymentMethod: 'Bank Transfer',
   description: '',
   gstin: '33DLJPS5802R1ZK'
@@ -75,6 +77,8 @@ const EMPTY_FORM = () => ({
 const PaymentVoucher = () => {
   const [suppliers, setSuppliers] = useState([]);
   const [vouchers, setVouchers] = useState([]);
+  const [banks, setBanks] = useState([]); // <-- Dynamic banks state
+  
   const [selectedSupplier, setSelectedSupplier] = useState(null);
   const [fetching, setFetching] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -123,12 +127,15 @@ const PaymentVoucher = () => {
     const fetchData = async () => {
       setFetching(true);
       try {
-        const [suppliersSnap, vouchersSnap] = await Promise.all([
+        const [suppliersSnap, vouchersSnap, banksSnap] = await Promise.all([
           getDocs(suppliersCollectionRef),
-          getDocs(vouchersCollectionRef)
+          getDocs(vouchersCollectionRef),
+          getDocs(collection(db, 'banks')) // <-- Fetch banks
         ]);
+        
         const suppliersList = suppliersSnap.docs.map(d => ({ ...d.data(), id: d.id }));
         setSuppliers(suppliersList);
+        setBanks(banksSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }))); // <-- Set banks
 
         const list = vouchersSnap.docs.map(d => ({
           ...d.data(),
@@ -193,13 +200,24 @@ const PaymentVoucher = () => {
     setSelectedSupplier(supplier);
     setFormData(prev => ({
       ...prev,
-      supplierId,
-      bankName: supplier?.bankName || prev.bankName
+      supplierId
     }));
   };
 
   const handleChange = (e) => {
     setFormData(prev => ({ ...prev, [e.target.name]: e.target.value }));
+  };
+
+  // Handle Dynamic Bank Selection
+  const handleBankChange = (e) => {
+    const selectedBankId = e.target.value;
+    const selectedBank = banks.find(b => b.id === selectedBankId);
+    setFormData(prev => ({
+      ...prev,
+      bankId: selectedBankId,
+      bankName: selectedBank?.bankName || '',
+      accountNumber: selectedBank?.accountNumber || ''
+    }));
   };
 
   const resetForm = async () => {
@@ -229,7 +247,7 @@ const PaymentVoucher = () => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(formData.date)) return 'Payment date must be in YYYY-MM-DD format';
 
     if (!formData.place || !formData.place.trim()) return 'Please enter place of supply';
-    if (!formData.bankName || !formData.bankName.trim()) return 'Please enter bank name';
+    if (!formData.bankId) return 'Please select a bank';
     if (!formData.paymentMethod) return 'Please select a payment method';
 
     return null;
@@ -256,7 +274,9 @@ const PaymentVoucher = () => {
         date: formData.date,
         place: formData.place.trim(),
         voucherNo: formData.voucherNo,
-        bankName: formData.bankName.trim(),
+        bankId: formData.bankId,             // <-- Save dynamic bank details
+        bankName: formData.bankName,
+        accountNumber: formData.accountNumber,
         paymentMethod: formData.paymentMethod,
         description: (formData.description || '').trim(),
         gstin: formData.gstin,
@@ -300,7 +320,9 @@ const PaymentVoucher = () => {
       date: voucher.date || format(new Date(), 'yyyy-MM-dd'),
       place: voucher.place || 'Tamilnadu (33)',
       voucherNo: String(voucher.voucherNo ?? ''),
+      bankId: voucher.bankId || '',
       bankName: voucher.bankName || '',
+      accountNumber: voucher.accountNumber || '',
       paymentMethod: voucher.paymentMethod || 'Bank Transfer',
       description: voucher.description || '',
       gstin: voucher.gstin || '33DLJPS5802R1ZK'
@@ -364,13 +386,18 @@ const PaymentVoucher = () => {
     pdf.setFont('helvetica', 'bold');
     pdf.text('PAYMENT VOUCHER', 105, 55, { align: 'center' });
 
+    let bankDisplay = voucher.bankName || 'N/A';
+    if (voucher.accountNumber) {
+      bankDisplay += ` (A/C: ****${voucher.accountNumber.slice(-4)})`;
+    }
+
     const tableData = [
       ['Voucher No.', voucher.voucherNo || 'N/A'],
       ['Date', voucher.date || 'N/A'],
       ['Supplier Name', voucher.supplierName || 'N/A'],
       ['Supplier GSTIN', voucher.supplierGstin || 'N/A'],
       ['Place of Supply', voucher.place || 'Tamilnadu (33)'],
-      ['Bank Name', voucher.bankName || 'N/A'],
+      ['Bank Name', bankDisplay],
       ['Payment Method', voucher.paymentMethod || 'Bank Transfer'],
       ['Amount (₹)', fmt(voucher.amount)]
     ];
@@ -415,6 +442,12 @@ const PaymentVoucher = () => {
 
   const PrintVoucher = React.forwardRef(({ voucher }, ref) => {
     if (!voucher) return null;
+    
+    let bankDisplay = voucher.bankName || 'N/A';
+    if (voucher.accountNumber) {
+      bankDisplay += ` (A/C: ****${voucher.accountNumber.slice(-4)})`;
+    }
+
     return (
       <div ref={ref} style={{
         padding: '20px', fontFamily: 'Arial',
@@ -446,7 +479,7 @@ const PaymentVoucher = () => {
             <tr><td style={{ border: '1px solid #000', padding: '5px', fontWeight: 'bold' }}>Supplier Name</td><td style={{ border: '1px solid #000', padding: '5px' }}>{voucher.supplierName}</td></tr>
             <tr><td style={{ border: '1px solid #000', padding: '5px', fontWeight: 'bold' }}>Supplier GSTIN</td><td style={{ border: '1px solid #000', padding: '5px' }}>{voucher.supplierGstin || 'N/A'}</td></tr>
             <tr><td style={{ border: '1px solid #000', padding: '5px', fontWeight: 'bold' }}>Place of Supply</td><td style={{ border: '1px solid #000', padding: '5px' }}>{voucher.place || 'Tamilnadu (33)'}</td></tr>
-            <tr><td style={{ border: '1px solid #000', padding: '5px', fontWeight: 'bold' }}>Bank Name</td><td style={{ border: '1px solid #000', padding: '5px' }}>{voucher.bankName}</td></tr>
+            <tr><td style={{ border: '1px solid #000', padding: '5px', fontWeight: 'bold' }}>Bank Name</td><td style={{ border: '1px solid #000', padding: '5px' }}>{bankDisplay}</td></tr>
             <tr><td style={{ border: '1px solid #000', padding: '5px', fontWeight: 'bold' }}>Payment Method</td><td style={{ border: '1px solid #000', padding: '5px' }}>{voucher.paymentMethod || 'Bank Transfer'}</td></tr>
             <tr><td style={{ border: '1px solid #000', padding: '5px', fontWeight: 'bold' }}>Amount (₹)</td><td style={{ border: '1px solid #000', padding: '5px' }}>{fmt(voucher.amount)}</td></tr>
             {voucher.description && (
@@ -528,9 +561,6 @@ const PaymentVoucher = () => {
               </Typography>
             </Box>
           </Box>
-          <Button variant="contained" disableElevation sx={{ bgcolor: '#e3f2fd', color: '#1976d2', '&:hover': { bgcolor: '#bbdefb' }, textTransform: 'none' }}>
-            View All Vouchers
-          </Button>
         </Box>
 
         <Box component="form" onSubmit={handleSubmit}>
@@ -581,11 +611,21 @@ const PaymentVoucher = () => {
               <TextField name="place" value={formData.place} onChange={handleChange} fullWidth sx={inputStyle} required disabled={loading} />
             </Grid>
 
+            {/* DYNAMIC BANK SELECTOR */}
             <Grid size={{ xs: 12, md: 6, lg: 3 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <AccountBalance fontSize="small" color="primary" /> Bank Name *
               </Typography>
-              <TextField name="bankName" value={formData.bankName} onChange={handleChange} fullWidth sx={inputStyle} required disabled={loading} helperText={formData.supplierId ? 'Auto-filled from supplier' : ''} />
+              <FormControl fullWidth sx={inputStyle} required>
+                <Select name="bankId" value={formData.bankId} onChange={handleBankChange} disabled={loading || fetching} displayEmpty>
+                  <MenuItem value="" disabled><em>Select a bank</em></MenuItem>
+                  {banks.map((b) => (
+                    <MenuItem key={b.id} value={b.id}>
+                      {b.bankName} {b.accountNumber ? `(****${b.accountNumber.slice(-4)})` : ''}
+                    </MenuItem>
+                  ))}
+                </Select>
+              </FormControl>
             </Grid>
 
             <Grid size={{ xs: 12, md: 6, lg: 3 }}>
@@ -611,7 +651,7 @@ const PaymentVoucher = () => {
             <Box sx={{ mt: 3, p: 2, borderRadius: 2, backgroundColor: '#f8fafc', border: '1px solid #e0e0e0' }}>
               <Typography variant="subtitle2" color="primary">Supplier Info:</Typography>
               <Typography variant="body2">Contact: {selectedSupplier.contactPerson || 'N/A'} | Phone: {selectedSupplier.phone || 'N/A'} | GSTIN: {selectedSupplier.gstNumber || 'N/A'}</Typography>
-              {selectedSupplier.bankName && <Typography variant="body2">Bank: {selectedSupplier.bankName} {selectedSupplier.accountNumber ? `| A/C: ${selectedSupplier.accountNumber}` : ''} {selectedSupplier.ifscCode ? `| IFSC: ${selectedSupplier.ifscCode}` : ''}</Typography>}
+              {selectedSupplier.bankName && <Typography variant="body2">Supplier's Registered Bank: {selectedSupplier.bankName} {selectedSupplier.accountNumber ? `| A/C: ${selectedSupplier.accountNumber}` : ''} {selectedSupplier.ifscCode ? `| IFSC: ${selectedSupplier.ifscCode}` : ''}</Typography>}
             </Box>
           )}
 
@@ -638,7 +678,7 @@ const PaymentVoucher = () => {
                 supplierName: selectedSupplier?.name || formData.supplierName || '',
                 supplierGstin: selectedSupplier?.gstNumber || formData.supplierGstin || ''
               })}
-              disabled={!formData.supplierId || loading}
+              disabled={!formData.supplierId || !formData.bankId || loading}
               sx={{ textTransform: 'none', borderColor: '#1976d2', color: '#1976d2', px: 3 }}
             >
               Export PDF
@@ -724,7 +764,14 @@ const PaymentVoucher = () => {
                     <TableCell><Typography fontWeight="500">{voucher.voucherNo}</Typography></TableCell>
                     <TableCell>{voucher.supplierName || '—'}</TableCell>
                     <TableCell>{voucher.date}</TableCell>
-                    <TableCell>{voucher.paymentMethod || 'Bank Transfer'}</TableCell>
+                    <TableCell>
+                      {voucher.paymentMethod || 'Bank Transfer'}
+                      {voucher.accountNumber && (
+                        <Typography variant="caption" display="block" color="text.secondary">
+                          ****{voucher.accountNumber.slice(-4)}
+                        </Typography>
+                      )}
+                    </TableCell>
                     <TableCell align="right" sx={{ fontWeight: 'bold' }}>{fmt(voucher.amount)}</TableCell>
                     <TableCell>
                       <IconButton onClick={() => handleEdit(voucher)} color="primary" size="small" disabled={loading}><Edit fontSize="small" /></IconButton>
