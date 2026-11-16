@@ -1,4 +1,4 @@
-// src/pages/Receipt.js — Themed UI + QR & Print
+// src/pages/Receipt.js — Themed UI + QR & Print + Date Range Filter
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { addDoc, collection, getDocs, doc, updateDoc, deleteDoc, query, where, writeBatch } from 'firebase/firestore';
 import { db } from '../config/firebase';
@@ -6,16 +6,16 @@ import { uploadInvoice } from '../cloudinaryUpload';
 import { useReactToPrint } from 'react-to-print';
 import { format } from 'date-fns';
 import { jsPDF } from 'jspdf';
-import { 
-  TextField, Button, Box, Table, TableBody, 
-  TableCell, TableContainer, TableHead, TableRow, Paper, FormControl, 
+import {
+  TextField, Button, Box, Table, TableBody,
+  TableCell, TableContainer, TableHead, TableRow, Paper, FormControl,
   Select, MenuItem, IconButton, Alert, CircularProgress,
   Dialog, DialogTitle, DialogContent, DialogActions,
   Typography, Grid, Avatar, Divider, Tooltip, Autocomplete
 } from '@mui/material';
-import { 
-  PictureAsPdf as PictureAsPdfIcon, 
-  Edit, Delete, Receipt as ReceiptIcon, 
+import {
+  PictureAsPdf as PictureAsPdfIcon,
+  Edit, Delete, Receipt as ReceiptIcon,
   Person, CalendarToday, AttachMoney, Payment, AccountBalance,
   Add, Clear, Print, CloudUpload, Download
 } from '@mui/icons-material';
@@ -25,7 +25,7 @@ function numberToWords(num) {
   const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'];
   const teens = ['Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
   const tens = ['', 'Ten', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
-  
+
   function convertLessThanOneThousand(n) {
     if (n === 0) return '';
     if (n < 10) return ones[n];
@@ -33,12 +33,12 @@ function numberToWords(num) {
     if (n < 100) return tens[Math.floor(n / 10)] + (n % 10 !== 0 ? ' ' + ones[n % 10] : '');
     return ones[Math.floor(n / 100)] + ' Hundred' + (n % 100 !== 0 ? ' and ' + convertLessThanOneThousand(n % 100) : '');
   }
-  
+
   if (num === 0) return 'Zero Rupees';
   let rupees = Math.floor(num);
   let paise = Math.round((num - rupees) * 100);
   let words = '';
-  
+
   if (rupees > 0) {
     if (rupees >= 10000000) { words += convertLessThanOneThousand(Math.floor(rupees / 10000000)) + ' Crore '; rupees %= 10000000; }
     if (rupees >= 100000) { words += convertLessThanOneThousand(Math.floor(rupees / 100000)) + ' Lakh '; rupees %= 100000; }
@@ -130,7 +130,7 @@ const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
       </div>
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginTop: '30px' }}>
-        
+
         {/* Bank Details */}
         <div style={{ fontSize: '12px', flex: 1 }}>
           <p style={{ fontStyle: 'italic', marginBottom: '8px' }}>
@@ -154,7 +154,7 @@ const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
           <p style={{ fontSize: '12px', marginBottom: '8px' }}><strong>Scan to pay via UPI</strong></p>
           <img src="/QR.jpeg" alt="UPI QR" style={{ width: '100px', height: '100px', border: '1px solid #ccc', padding: '5px', borderRadius: '8px' }} />
         </div>
-        
+
         {/* Signature */}
         <div style={{ textAlign: 'right', flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
           <p style={{ margin: 0 }}>For "TRAVELWINGS"</p>
@@ -170,22 +170,24 @@ const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
 const Receipt = () => {
   const [customers, setCustomers] = useState([]);
   const [receipts, setReceipts] = useState([]);
-  const [banks, setBanks] = useState([]); // <-- NEW: Dynamic banks state
+  const [banks, setBanks] = useState([]);
   const [selectedCustomer, setSelectedCustomer] = useState(null);
-  
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [editingId, setEditingId] = useState(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [receiptToDelete, setReceiptToDelete] = useState(null);
   const [historySearch, setHistorySearch] = useState('');
+  const [dateFrom, setDateFrom] = useState(''); // NEW
+  const [dateTo, setDateTo] = useState('');     // NEW
   const [adjustmentOpen, setAdjustmentOpen] = useState(false);
   const [adjustmentInvoices, setAdjustmentInvoices] = useState([]);
   const [adjustmentRows, setAdjustmentRows] = useState({});
   const [adjustmentSearch, setAdjustmentSearch] = useState('');
   const [savingReceipt, setSavingReceipt] = useState(false);
   const [isUploadingDocument, setIsUploadingDocument] = useState(false);
-  
+
   // Print State
   const [printReceipt, setPrintReceipt] = useState(null);
   const [isPrinting, setIsPrinting] = useState(false);
@@ -206,7 +208,7 @@ const Receipt = () => {
   const [formData, setFormData] = useState({
     customerId: '', amount: '', date: format(new Date(), 'yyyy-MM-dd'),
     receiptNo: '', paymentMode: 'Cash', paymentName: '',
-    bankId: '', bankName: '', accountNumber: '', // <-- NEW: Bank fields
+    bankId: '', bankName: '', accountNumber: '',
     docName: '', docUrl: '', docPublicId: '', docResourceType: ''
   });
 
@@ -222,7 +224,7 @@ const Receipt = () => {
         if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
         const blob = await res.blob();
         if (!blob.type.startsWith('image/')) throw new Error('File is not an image');
-        
+
         const reader = new FileReader();
         reader.onloadend = () => setter(reader.result);
         reader.readAsDataURL(blob);
@@ -249,20 +251,19 @@ const Receipt = () => {
     const fetchData = async () => {
       try {
         setLoading(true);
-        // Fetch customers, receipts, and banks
         const [customersData, receiptsData, banksData] = await Promise.all([
           getDocs(customersCollectionRef),
           getDocs(receiptsCollectionRef),
-          getDocs(collection(db, 'banks')) // <-- Fetch dynamic banks
+          getDocs(collection(db, 'banks'))
         ]);
-        
+
         setCustomers(customersData.docs.map(doc => ({ ...doc.data(), id: doc.id })));
-        setBanks(banksData.docs.map(doc => ({ id: doc.id, ...doc.data() }))); // <-- Set banks
-        
-        const sorted = receiptsData.docs.map(doc => ({ 
+        setBanks(banksData.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+
+        const sorted = receiptsData.docs.map(doc => ({
           ...doc.data(), id: doc.id, amount: parseFloat(doc.data().amount) || 0
         })).sort((a, b) => (parseInt(b.receiptNo) || 0) - (parseInt(a.receiptNo) || 0));
-        
+
         setReceipts(sorted);
         setFormData(prev => ({ ...prev, receiptNo: generateReceiptNo(sorted) }));
       } catch (err) {
@@ -274,36 +275,32 @@ const Receipt = () => {
     fetchData();
   }, []);
 
-  // Handle Autocomplete Customer Selection
   const handleCustomerSelect = (value) => {
     setSelectedCustomer(value || null);
     setFormData(prev => ({ ...prev, customerId: value?.id || '' }));
   };
 
-  // Handle form changes (including dynamic bank selection)
   const handleChange = (e) => {
     const { name, value } = e.target;
-    
+
     if (name === 'paymentMode') {
-      // Find if the selected value matches a dynamic bank
       const selectedBank = banks.find(b => b.bankName === value);
-      
+
       if (selectedBank) {
-        setFormData(prev => ({ 
-          ...prev, 
-          paymentMode: value, 
-          bankId: selectedBank.id, 
-          bankName: selectedBank.bankName, 
-          accountNumber: selectedBank.accountNumber 
+        setFormData(prev => ({
+          ...prev,
+          paymentMode: value,
+          bankId: selectedBank.id,
+          bankName: selectedBank.bankName,
+          accountNumber: selectedBank.accountNumber
         }));
       } else {
-        // Standard modes (Cash, Cheque, UPI, etc.) clear bank details
-        setFormData(prev => ({ 
-          ...prev, 
-          paymentMode: value, 
-          bankId: '', 
-          bankName: '', 
-          accountNumber: '' 
+        setFormData(prev => ({
+          ...prev,
+          paymentMode: value,
+          bankId: '',
+          bankName: '',
+          accountNumber: ''
         }));
       }
     } else {
@@ -323,7 +320,6 @@ const Receipt = () => {
     setError(null);
   };
 
-  // ── Cloudinary receipt document upload ──
   const handleDocUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -377,7 +373,6 @@ const Receipt = () => {
     document.body.removeChild(link);
   };
 
-  // ── Quick-add Customer ──
   const handleSaveNewCustomer = async () => {
     if (!newCustomer.name.trim()) return;
     try {
@@ -406,7 +401,6 @@ const Receipt = () => {
     }
   };
 
-  // Save is a two-step process: open bill-wise allocation first, then confirm.
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (loading || savingReceipt) return;
@@ -502,7 +496,6 @@ const Receipt = () => {
     setSavingReceipt(true);
     try {
       const now = new Date().toISOString();
-      // formData already contains bankId, bankName, and accountNumber which get saved here
       const receiptData = {
         ...formData,
         customerName: selectedCustomer?.name || '',
@@ -560,7 +553,7 @@ const Receipt = () => {
     setFormData({
       customerId: receipt.customerId, amount: receipt.amount.toString(), date: receipt.date,
       receiptNo: receipt.receiptNo, paymentMode: receipt.paymentMode || 'Cash', paymentName: receipt.paymentName || '',
-      bankId: receipt.bankId || '', bankName: receipt.bankName || '', accountNumber: receipt.accountNumber || '', // <-- Populate Bank info
+      bankId: receipt.bankId || '', bankName: receipt.bankName || '', accountNumber: receipt.accountNumber || '',
       docName: receipt.docName || '', docUrl: receipt.docUrl || '',
       docPublicId: receipt.docPublicId || '', docResourceType: receipt.docResourceType || ''
     });
@@ -570,7 +563,7 @@ const Receipt = () => {
   const confirmDelete = async () => {
     try {
       await deleteDoc(doc(db, 'receipts', receiptToDelete.id));
-      
+
       const q = query(ledgerCollectionRef, where('receiptNo', '==', receiptToDelete.receiptNo), where('type', '==', 'receipt'));
       const ledgerSnap = await getDocs(q);
       for (const lDoc of ledgerSnap.docs) {
@@ -580,7 +573,7 @@ const Receipt = () => {
       const snap = await getDocs(receiptsCollectionRef);
       const fresh = snap.docs.map(d => ({ ...d.data(), id: d.id, amount: parseFloat(d.data().amount) || 0 }))
         .sort((a, b) => (parseInt(b.receiptNo) || 0) - (parseInt(a.receiptNo) || 0));
-      
+
       setReceipts(fresh);
       setDeleteDialogOpen(false);
       if (editingId === receiptToDelete.id) resetForm(fresh);
@@ -590,7 +583,6 @@ const Receipt = () => {
     }
   };
 
-  // ─── Build a preview receipt from current form ───
   const buildPreviewReceipt = () => {
     return {
       id: editingId || 'preview',
@@ -602,7 +594,7 @@ const Receipt = () => {
       amount: formData.amount || 0,
       paymentMode: formData.paymentMode,
       paymentName: formData.paymentName,
-      accountNumber: formData.accountNumber || '', // <-- Include bank info in print
+      accountNumber: formData.accountNumber || '',
       docName: formData.docName || '',
       docUrl: formData.docUrl || '',
       docPublicId: formData.docPublicId || '',
@@ -610,13 +602,11 @@ const Receipt = () => {
     };
   };
 
-  // ─── CORE PDF GENERATION FUNCTION ───
   const buildPDF = (receipt) => {
     try {
       const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
 
-      // Logo (Top Right)
       try {
         if (logoBase64) {
           doc.addImage(logoBase64, 'JPEG', 160, 10, 35, 15);
@@ -635,16 +625,16 @@ const Receipt = () => {
       doc.setFontSize(14); doc.setFont('helvetica', 'bold');
       doc.text('RECEIPT', pageWidth / 2, 49, { align: 'center' });
       let y = 59;
-      
+
       let modeText = receipt.paymentMode || 'Cash';
       if (receipt.accountNumber) {
         modeText += ` [A/C: ****${receipt.accountNumber.slice(-4)}]`;
       }
 
       const rows = [
-        ['Receipt No:', receipt.receiptNo], 
+        ['Receipt No:', receipt.receiptNo],
         ['Date:', receipt.date],
-        ['Customer Name:', receipt.customerName], 
+        ['Customer Name:', receipt.customerName],
         ['Amount (₹):', parseFloat(receipt.amount).toFixed(2)],
         ['Payment Mode:', modeText]
       ];
@@ -659,16 +649,15 @@ const Receipt = () => {
 
       y += 5;
       doc.setFont('helvetica', 'bold'); doc.text('Amount in Words:', 20, y);
-      doc.setFont('helvetica', 'normal'); 
+      doc.setFont('helvetica', 'normal');
       const words = doc.splitTextToSize(numberToWords(parseFloat(receipt.amount)), 120);
       doc.text(words, 60, y);
       y += (words.length * 5);
-      
+
       if (receipt.paymentMode !== 'Cash') {
         y += 5; doc.setFont('helvetica', 'italic'); doc.text(`(${receipt.paymentMode} Subject to Realisation)`, 20, y);
       }
 
-      // Bank Details
       y += 15;
       doc.setFont('helvetica', 'italic');
       doc.setFontSize(9);
@@ -685,14 +674,12 @@ const Receipt = () => {
       doc.text('IFS Code     : SBIN 0018158', 20, bankY + 25);
       doc.text('GPAY No      : 7200266119', 20, bankY + 30);
 
-      // QR Code
       doc.setFont('helvetica', 'bold');
       doc.text('Scan to pay via UPI', 90, bankY);
       try {
         if (qrBase64) doc.addImage(qrBase64, 'JPEG', 90, bankY + 5, 30, 30);
       } catch (e) { console.warn('QR failed', e); }
 
-      // Signature
       doc.setFont('helvetica', 'normal');
       doc.text('For "TRAVELWINGS"', 150, bankY);
       try {
@@ -717,7 +704,6 @@ const Receipt = () => {
     setIsExporting(false);
   };
 
-  // ─── PRINT LOGIC ───
   const handlePrint = useReactToPrint({
     contentRef: receiptRef,
     documentTitle: `Receipt_${printReceipt?.receiptNo || 'TravelWings'}`,
@@ -787,7 +773,6 @@ const Receipt = () => {
     generatePDF(buildPreviewReceipt());
   };
 
-  // ─── Custom Theme Styles ───
   const inputStyle = {
     '& .MuiOutlinedInput-root': {
       borderRadius: 2,
@@ -803,9 +788,24 @@ const Receipt = () => {
     px: 2, whiteSpace: 'nowrap', minWidth: 'auto'
   };
 
+  // ─── Combined filter for receipt history (search + date range) ───
+  const filteredReceipts = receipts.filter(r => {
+    const term = historySearch.trim().toLowerCase();
+    const matchesSearch = !term || [r.customerName, r.receiptNo, ...(r.allocations || []).map(a => a.invoiceNumber)]
+      .some(v => String(v || '').toLowerCase().includes(term));
+
+    const rDate = String(r.date || '').slice(0, 10);
+    const matchesFrom = !dateFrom || (rDate && rDate >= dateFrom);
+    const matchesTo = !dateTo || (rDate && rDate <= dateTo);
+
+    return matchesSearch && matchesFrom && matchesTo;
+  });
+
+  const hasActiveFilters = !!(historySearch.trim() || dateFrom || dateTo);
+
   return (
     <Box sx={{ maxWidth: 1400, margin: '0 auto', pb: 4 }}>
-      
+
       {/* ─── HERO BANNER ─── */}
       <Box sx={{
         position: 'relative', borderRadius: 3, overflow: 'hidden', mb: 4, px: 4, py: 2.5,
@@ -852,7 +852,6 @@ const Receipt = () => {
 
         <Box component="form" onSubmit={handleSubmit}>
           <Grid container spacing={3}>
-            {/* Row 1 */}
             <Grid size={{ xs: 12, md: 6, lg: 4 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <Person fontSize="small" color="success" /> Select Customer *
@@ -920,7 +919,6 @@ const Receipt = () => {
               <TextField name="date" type="date" value={formData.date} onChange={handleChange} fullWidth sx={inputStyle} InputLabelProps={{ shrink: true }} disabled={loading} required />
             </Grid>
 
-            {/* Row 2 */}
             <Grid size={{ xs: 12, md: 6, lg: 4 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <AttachMoney fontSize="small" color="success" /> Amount (₹) *
@@ -928,22 +926,19 @@ const Receipt = () => {
               <TextField name="amount" type="number" value={formData.amount} onChange={handleChange} fullWidth placeholder="0.00" sx={inputStyle} inputProps={{ min: 0.01, step: 0.01 }} disabled={loading} required />
             </Grid>
 
-            {/* ─── DYNAMIC PAYMENT MODE DROPDOWN ─── */}
             <Grid size={{ xs: 12, md: 6, lg: 4 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <Payment fontSize="small" color="info" /> Payment Mode *
               </Typography>
               <FormControl fullWidth sx={inputStyle} required>
                 <Select name="paymentMode" value={formData.paymentMode} onChange={handleChange} disabled={loading}>
-                  
-                  {/* Standard Modes */}
+
                   <MenuItem value="Cash">Cash</MenuItem>
                   <MenuItem value="Cheque">Cheque</MenuItem>
                   <MenuItem value="UPI">UPI</MenuItem>
                   <MenuItem value="Credit Card">Credit Card</MenuItem>
                   <MenuItem value="Debit Card">Debit Card</MenuItem>
-                  
-                  {/* Dynamically Loaded Banks */}
+
                   {banks.map(b => (
                     <MenuItem key={b.id} value={b.bankName}>
                       {b.bankName} {b.accountNumber ? `(****${b.accountNumber.slice(-4)})` : ''}
@@ -1003,18 +998,18 @@ const Receipt = () => {
 
           {/* ─── Action Buttons ─── */}
           <Box sx={{ mt: 4, display: 'flex', justifyContent: 'flex-end', gap: 2, flexWrap: 'wrap' }}>
-            <Button 
-              variant="outlined" 
-              onClick={() => resetForm()} 
+            <Button
+              variant="outlined"
+              onClick={() => resetForm()}
               disabled={loading}
               startIcon={<Clear />}
               sx={{ textTransform: 'none', color: 'text.secondary', borderColor: '#e0e0e0', px: 3 }}
             >
               Clear
             </Button>
-            <Button 
-              type="submit" 
-              variant="contained" 
+            <Button
+              type="submit"
+              variant="contained"
               disabled={loading}
               startIcon={loading ? <CircularProgress size={20} color="inherit" /> : <Add />}
               sx={{ textTransform: 'none', bgcolor: '#1976d2', '&:hover': { bgcolor: '#1565c0' }, px: 4 }}
@@ -1050,12 +1045,61 @@ const Receipt = () => {
             <Avatar sx={{ bgcolor: '#2e7d32', width: 56, height: 56 }}><ReceiptIcon fontSize="large" /></Avatar>
             <Box>
               <Typography variant="h5" fontWeight="bold">Receipt History</Typography>
-              <Typography variant="body2" color="text.secondary">Search by customer name, receipt number or invoice number</Typography>
+              <Typography variant="body2" color="text.secondary">
+                Search by customer / receipt / invoice and filter by date range
+              </Typography>
             </Box>
           </Box>
-          <TextField size="small" value={historySearch} onChange={e => setHistorySearch(e.target.value)}
-            placeholder="Search customer / receipt / invoice..." sx={{ minWidth: { xs: '100%', sm: 340 } }} />
+
+          {/* ─── Filters: Search + Start Date + End Date ─── */}
+          <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center', flexWrap: 'wrap', width: { xs: '100%', md: 'auto' } }}>
+            <TextField
+              size="small"
+              value={historySearch}
+              onChange={e => setHistorySearch(e.target.value)}
+              placeholder="Search customer / receipt / invoice..."
+              sx={{ minWidth: { xs: '100%', sm: 260 } }}
+            />
+            <TextField
+              size="small"
+              type="date"
+              label="Start Date"
+              value={dateFrom}
+              onChange={e => setDateFrom(e.target.value)}
+              InputLabelProps={{ shrink: true }}
+              inputProps={{ max: dateTo || undefined }}
+              sx={{ minWidth: 160 }}
+            />
+            <TextField
+              size="small"
+              type="date"
+              label="End Date"
+              value={dateTo}
+              onChange={e => setDateTo(e.target.value)}
+              InputLabelProps={{ shrink: true }}
+              inputProps={{ min: dateFrom || undefined }}
+              sx={{ minWidth: 160 }}
+            />
+            <Button
+              variant="outlined"
+              size="small"
+              startIcon={<Clear />}
+              disabled={!hasActiveFilters}
+              onClick={() => { setHistorySearch(''); setDateFrom(''); setDateTo(''); }}
+              sx={{ textTransform: 'none', height: 40 }}
+            >
+              Clear
+            </Button>
+          </Box>
         </Box>
+
+        {hasActiveFilters && (
+          <Alert severity="info" sx={{ mb: 2 }} onClose={() => { setHistorySearch(''); setDateFrom(''); setDateTo(''); }}>
+            Showing <strong>{filteredReceipts.length}</strong> of <strong>{receipts.length}</strong> receipt(s)
+            {dateFrom && dateTo ? ` between ${dateFrom} and ${dateTo}` : dateFrom ? ` from ${dateFrom}` : dateTo ? ` up to ${dateTo}` : ''}
+            {historySearch.trim() ? ` matching "${historySearch.trim()}"` : ''}.
+          </Alert>
+        )}
 
         <TableContainer>
           <Table>
@@ -1071,12 +1115,7 @@ const Receipt = () => {
               </TableRow>
             </TableHead>
             <TableBody>
-              {receipts.filter(r => {
-                const term = historySearch.trim().toLowerCase();
-                if (!term) return true;
-                return [r.customerName, r.receiptNo, ...(r.allocations || []).map(a => a.invoiceNumber)]
-                  .some(v => String(v || '').toLowerCase().includes(term));
-              }).map(r => (
+              {filteredReceipts.map(r => (
                 <TableRow key={r.id} hover>
                   <TableCell><Typography fontWeight="500">{r.receiptNo}</Typography></TableCell>
                   <TableCell>{r.customerName}</TableCell>
@@ -1125,10 +1164,14 @@ const Receipt = () => {
                   </TableCell>
                 </TableRow>
               ))}
-              {receipts.length === 0 && (
+              {filteredReceipts.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={7} align="center" sx={{ py: 4 }}>
-                    <Typography color="textSecondary">No receipts found</Typography>
+                    <Typography color="textSecondary">
+                      {hasActiveFilters
+                        ? 'No receipts match the current filters. Try adjusting the dates or search.'
+                        : 'No receipts found'}
+                    </Typography>
                   </TableCell>
                 </TableRow>
               )}

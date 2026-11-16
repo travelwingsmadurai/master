@@ -119,15 +119,21 @@ const Outstanding = () => {
     return [...map.values()];
   }, [outstandings]);
 
+  // ──────────────────────────────────────────────────────────────
+  // UPDATED: now includes the invoice's advanceAmount (money
+  // already collected when the invoice was created in Invoice.js).
+  // ──────────────────────────────────────────────────────────────
   const getInvoiceDue = (inv) => {
     const invoiceTotal = Math.max(0, Number(inv.totalAmount) || 0);
+    const advancePaid  = Math.max(0, Number(inv.advanceAmount) || 0); // from Invoice.js
+
     const outstandingRecord = consolidatedOutstandings.find(o => o.invoiceId === inv.id);
-    const outstandingPaid = outstandingRecord ? Math.max(0, Number(outstandingRecord.amountPaid) || 0) : 0;
-    const invoicePaid = Math.max(0, Number(
+    const outstandingPaid   = outstandingRecord ? Math.max(0, Number(outstandingRecord.amountPaid) || 0) : 0;
+    const invoicePaid       = Math.max(0, Number(
       inv.paidAmount ?? inv.amountPaid ?? inv.receivedAmount ?? inv.totalPaid ?? 0
     ) || 0);
 
-    // Read bill-wise receipt allocations. Support common field names used by receipt forms.
+    // Bill-wise receipt allocations (unchanged)
     let receiptAllocated = 0;
     receipts.forEach(receipt => {
       const allocationLists = Array.isArray(receipt.allocations) && receipt.allocations.length
@@ -148,9 +154,14 @@ const Outstanding = () => {
       });
     });
 
-    // The same receipt may be represented in invoice fields or the outstanding record.
-    // Use the greatest known paid total rather than adding duplicate representations.
-    const paid = Math.min(invoiceTotal, Math.max(outstandingPaid, invoicePaid, receiptAllocated));
+    // All of these are cumulative "amount paid" figures from different sources.
+    // Take the max to avoid double-counting, but make sure the advance (which
+    // only lives on the invoice) is included alongside receipt allocations.
+    const paid = Math.min(
+      invoiceTotal,
+      Math.max(outstandingPaid, invoicePaid, advancePaid + receiptAllocated)
+    );
+
     return { paid, due: Math.max(0, invoiceTotal - paid), outstandingRecord };
   };
 
@@ -292,6 +303,7 @@ const Outstanding = () => {
         const { paid, due, outstandingRecord } = getInvoiceDue(inv);
         return {
           ...inv, paid, due, outstandingRecord,
+          advance: Math.max(0, Number(inv.advanceAmount) || 0),
           overdueDays: overdueDaysFor(inv.date || inv.invoiceDate || inv.createdAt),
           dueDate: dateValue(inv.date || inv.invoiceDate || inv.createdAt)
         };
@@ -548,6 +560,7 @@ const Outstanding = () => {
                 <TableCell sx={{ fontWeight: 'bold' }}>Overdue</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }}>Invoice No.</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }} align="right">Bill Amount (₹)</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }} align="right">Advance (₹)</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }} align="right">Previously Paid (₹)</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }} align="right">Outstanding (₹)</TableCell>
                 <TableCell sx={{ fontWeight: 'bold', minWidth: 170 }} align="right">Adjustment Now (₹)</TableCell>
@@ -570,6 +583,7 @@ const Outstanding = () => {
                       <Typography fontWeight={600}>{inv.invoiceNumber || inv.id.slice(0, 8)}</Typography>
                     </TableCell>
                     <TableCell align="right">{money(inv.totalAmount)}</TableCell>
+                    <TableCell align="right" sx={{ color: 'info.main' }}>{money(inv.advance)}</TableCell>
                     <TableCell align="right" sx={{ color: 'success.main' }}>{money(inv.paid)}</TableCell>
                     <TableCell align="right" sx={{ color: 'error.main', fontWeight: 'bold' }}>{money(inv.due)}</TableCell>
                     <TableCell align="right">
@@ -588,21 +602,21 @@ const Outstanding = () => {
               })}
               {selectedCustomer && fromDate && toDate && fromDate <= toDate && invoiceRows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={9} align="center" sx={{ py: 4 }}>
+                  <TableCell colSpan={10} align="center" sx={{ py: 4 }}>
                     No outstanding bills found for this customer in the selected date range.
                   </TableCell>
                 </TableRow>
               )}
               {(!selectedCustomer || !fromDate || !toDate) && (
                 <TableRow>
-                  <TableCell colSpan={9} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={10} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     Choose customer, From Date and To Date to load bill matching.
                   </TableCell>
                 </TableRow>
               )}
               {fromDate && toDate && fromDate > toDate && (
                 <TableRow>
-                  <TableCell colSpan={9} align="center" sx={{ py: 3, color: 'error.main' }}>
+                  <TableCell colSpan={10} align="center" sx={{ py: 3, color: 'error.main' }}>
                     From Date must be earlier than or equal to To Date.
                   </TableCell>
                 </TableRow>
@@ -807,33 +821,45 @@ const Outstanding = () => {
                 <TableCell sx={{ fontWeight: 'bold' }} align="right">Paid (₹)</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }} align="right">Remaining (₹)</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }}>Invoice Date</TableCell>
-                <TableCell sx={{ fontWeight: 'bold' }}>Overdue</TableCell>
-                <TableCell sx={{ fontWeight: 'bold' }}>Action</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }} align="center">Actions</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
-              {buildAllOutstandingRows().map(r => (
-                <TableRow key={r.invoiceId} hover>
-                  <TableCell>{r.customerName}</TableCell>
-                  <TableCell>{r.invoiceNumber}</TableCell>
-                  <TableCell align="right">{money(r.totalAmount)}</TableCell>
-                  <TableCell align="right" sx={{ color: 'success.main' }}>{money(r.amountPaid)}</TableCell>
-                  <TableCell align="right" sx={{ color: 'error.main', fontWeight: 'bold' }}>{money(r.remainingAmount)}</TableCell>
-                  <TableCell>{r.invoiceDate || '-'}</TableCell>
-                  <TableCell><Chip size="small" color={r.overdueDays > 0 ? 'error' : 'success'} label={r.overdueDays > 0 ? `Overdue Day ${r.overdueDays}` : 'Not overdue'} /></TableCell>
-                  <TableCell>
-                    {(() => {
-                      const record = consolidatedOutstandings.find(x => x.invoiceId === r.invoiceId);
-                      return record ? <IconButton color="error" size="small" onClick={() => {
-                        setOutstandingToDelete(record);
-                        setDeleteDialogOpen(true);
-                      }} disabled={saving}><Delete fontSize="small" /></IconButton> : '-';
-                    })()}
+              {consolidatedOutstandings.map(record => {
+                const invoice = invoices.find(i => i.id === record.invoiceId);
+                return (
+                  <TableRow key={record.id} hover>
+                    <TableCell>{record.customerName || invoice?.customerName || '-'}</TableCell>
+                    <TableCell>
+                      <Typography fontWeight={600}>
+                        {invoice?.invoiceNumber || (record.invoiceId ? record.invoiceId.slice(0, 8) : '-')}
+                      </Typography>
+                    </TableCell>
+                    <TableCell align="right">{money(record.totalAmount)}</TableCell>
+                    <TableCell align="right" sx={{ color: 'success.main' }}>{money(record.amountPaid)}</TableCell>
+                    <TableCell align="right" sx={{ color: 'error.main', fontWeight: 'bold' }}>{money(record.remainingAmount)}</TableCell>
+                    <TableCell>{dateValue(record.date) || dateValue(invoice?.date) || '-'}</TableCell>
+                    <TableCell align="center">
+                      <IconButton
+                        size="small"
+                        color="error"
+                        onClick={() => {
+                          setOutstandingToDelete(record);
+                          setDeleteDialogOpen(true);
+                        }}
+                      >
+                        <Delete fontSize="small" />
+                      </IconButton>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+              {!consolidatedOutstandings.length && (
+                <TableRow>
+                  <TableCell colSpan={7} align="center" sx={{ py: 3 }}>
+                    No outstanding records found.
                   </TableCell>
                 </TableRow>
-              ))}
-              {buildAllOutstandingRows().length === 0 && (
-                <TableRow><TableCell colSpan={8} align="center" sx={{ py: 4 }}>No outstanding invoice balances found.</TableCell></TableRow>
               )}
             </TableBody>
           </Table>
@@ -841,15 +867,18 @@ const Outstanding = () => {
       </Paper>
 
       <Dialog open={deleteDialogOpen} onClose={() => setDeleteDialogOpen(false)}>
-        <DialogTitle>Delete Payment Record?</DialogTitle>
+        <DialogTitle>Confirm Delete</DialogTitle>
         <DialogContent>
           <Typography>
-            This removes the saved payment adjustment for this invoice and resets its status to Active. Continue only if this payment entry is incorrect.
+            Are you sure you want to delete this outstanding payment record? The related invoice
+            status will be reset to <strong>active</strong>.
           </Typography>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDeleteDialogOpen(false)}>Cancel</Button>
-          <Button onClick={confirmDelete} color="error" variant="contained" disabled={saving}>Delete</Button>
+          <Button onClick={() => { setDeleteDialogOpen(false); setOutstandingToDelete(null); }}>Cancel</Button>
+          <Button onClick={confirmDelete} color="error" variant="contained" disabled={saving}>
+            {saving ? 'Deleting...' : 'Delete'}
+          </Button>
         </DialogActions>
       </Dialog>
     </Box>
