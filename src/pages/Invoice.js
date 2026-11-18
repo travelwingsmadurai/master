@@ -17,7 +17,7 @@ import {
 import {
   Print, PictureAsPdf, Edit, Delete, PersonAdd, Person, Add,
   Receipt, CalendarToday, Flight, AttachMoney, Business, Group, Clear,
-  Search as SearchIcon, CloudUpload, Download
+  Search as SearchIcon, CloudUpload, Download, AccountBalance, Payments
 } from '@mui/icons-material';
 
 // ──────────────────────────── Helpers ────────────────────────────
@@ -204,7 +204,6 @@ const PrintableInvoice = React.forwardRef(({ invoice }, ref) => {
       </div>
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginTop: '30px' }}>
-        
         <div style={{ fontSize: '12px', flex: 1 }}>
           <p style={{ fontStyle: 'italic', marginBottom: '8px' }}>
             *(Bank Transfer Subject to Realisation)*
@@ -226,7 +225,7 @@ const PrintableInvoice = React.forwardRef(({ invoice }, ref) => {
           <p style={{ fontSize: '12px', marginBottom: '8px' }}><strong>Scan to pay via UPI</strong></p>
           <img src="/QR.jpeg" alt="UPI QR" style={{ width: '100px', height: '100px', border: '1px solid #ccc', padding: '5px', borderRadius: '8px' }} />
         </div>
-        
+
         <div style={{ textAlign: 'right', flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
           <p style={{ margin: 0 }}>For "TRAVELWINGS"</p>
           <img src="/signature.png" alt="Signature" style={{ height: '60px', objectFit: 'contain', margin: '10px 0' }} />
@@ -244,6 +243,7 @@ const Invoice = () => {
   const [staffMembers, setStaffMembers] = useState([]);
   const [selectedStaff, setSelectedStaff] = useState(null);
   const [suppliers, setSuppliers] = useState([]);
+  const [banks, setBanks] = useState([]);                   // NEW
 
   const [formData, setFormData] = useState({
     customerId: '',
@@ -251,6 +251,9 @@ const Invoice = () => {
     supplierId: '',
     date: format(new Date(), 'yyyy-MM-dd'),
     advanceAmount: '',
+    advanceReceivedMode: 'Cash',       // NEW: 'Cash' | 'Bank'
+    advanceBankId: '',                 // NEW
+    advanceBankName: '',               // NEW (snapshot)
     airlineName: '',
     passengers: [],
     additionalItems: [],
@@ -301,6 +304,8 @@ const Invoice = () => {
   const staffCollectionRef = collection(db, 'staff');
   const suppliersCollectionRef = collection(db, 'suppliers');
   const invoicesCollectionRef = collection(db, 'invoices');
+  const receiptsCollectionRef = collection(db, 'receipts');   // NEW
+  const banksCollectionRef = collection(db, 'banks');         // NEW
 
   // Load images for PDF safely
   useEffect(() => {
@@ -310,7 +315,7 @@ const Invoice = () => {
         if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
         const blob = await res.blob();
         if (!blob.type.startsWith('image/')) throw new Error('File is not an image');
-        
+
         const reader = new FileReader();
         reader.onloadend = () => setter(reader.result);
         reader.readAsDataURL(blob);
@@ -349,7 +354,7 @@ const Invoice = () => {
     const itemsSellingTotal = items.reduce((s, i) => s + (parseFloat(i.sellingAmount) || 0), 0);
     const itemsProviderTotal = items.reduce((s, i) => s + (parseFloat(i.providerCost) || 0), 0);
     const additionalTotal = formData.additionalItems.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    const invoiceTotal = itemsSellingTotal + additionalTotal; 
+    const invoiceTotal = itemsSellingTotal + additionalTotal;
     const advance = Math.max(0, parseFloat(formData.advanceAmount) || 0);
     const balance = invoiceTotal - advance;
     return { itemsSellingTotal, itemsProviderTotal, additionalTotal, invoiceTotal, advance, balance };
@@ -359,16 +364,18 @@ const Invoice = () => {
     const fetchData = async () => {
       try {
         setLoading(true);
-        const [cust, staff, supp, inv] = await Promise.all([
+        const [cust, staff, supp, inv, bankSnap] = await Promise.all([
           getDocs(customersCollectionRef),
           getDocs(staffCollectionRef),
           getDocs(suppliersCollectionRef),
-          getDocs(query(invoicesCollectionRef, orderBy('invoiceNumber', 'desc')))
+          getDocs(query(invoicesCollectionRef, orderBy('invoiceNumber', 'desc'))),
+          getDocs(banksCollectionRef)                // NEW
         ]);
         setCustomers(cust.docs.map(d => ({ ...d.data(), id: d.id })));
         setStaffMembers(staff.docs.map(d => ({ ...d.data(), id: d.id })));
         setSuppliers(supp.docs.map(d => ({ ...d.data(), id: d.id })));
         setInvoices(inv.docs.map(d => ({ ...d.data(), id: d.id })));
+        setBanks(bankSnap.docs.map(d => ({ id: d.id, ...d.data() })));   // NEW
         setNextInvoiceNumber(await generateInvoiceNumber());
       } catch (err) {
         setError('Failed to load data. Please try again.');
@@ -411,10 +418,10 @@ const Invoice = () => {
       airlineName: supplier?.name || prev.airlineName
     }));
   };
-  
+
   const handleHeaderChange = (e) => {
     const { name, value } = e.target;
-    
+
     // Allow typing decimal points smoothly without auto-formatting to zero immediately
     if (name === 'advanceAmount') {
       if (value === '' || /^\d*\.?\d*$/.test(value)) {
@@ -422,8 +429,29 @@ const Invoice = () => {
       }
       return;
     }
-    
+
+    // When switching back to Cash, clear bank selection
+    if (name === 'advanceReceivedMode') {
+      setFormData(prev => ({
+        ...prev,
+        advanceReceivedMode: value,
+        advanceBankId: value === 'Bank' ? prev.advanceBankId : '',
+        advanceBankName: value === 'Bank' ? prev.advanceBankName : ''
+      }));
+      return;
+    }
+
     setFormData(prev => ({ ...prev, [name]: value }));
+  };
+
+  const handleBankSelect = (e) => {
+    const bankId = e.target.value;
+    const bank = banks.find(b => b.id === bankId);
+    setFormData(prev => ({
+      ...prev,
+      advanceBankId: bankId,
+      advanceBankName: bank?.bankName || ''
+    }));
   };
 
   const handlePassengerChange = (e) => {
@@ -618,7 +646,11 @@ const Invoice = () => {
     setFormData({
       customerId: '', staffId: '', supplierId: '',
       date: format(new Date(), 'yyyy-MM-dd'),
-      advanceAmount: '', airlineName: '',
+      advanceAmount: '',
+      advanceReceivedMode: 'Cash',      // NEW
+      advanceBankId: '',                // NEW
+      advanceBankName: '',              // NEW
+      airlineName: '',
       passengers: [], additionalItems: [],
       docData: '', docName: '', docUrl: '', docPublicId: '', docResourceType: ''
     });
@@ -672,11 +704,20 @@ const Invoice = () => {
       setError('Advance amount cannot exceed the invoice total.');
       return;
     }
+
+    // NEW: enforce bank selection when mode = Bank and advance > 0
+    if (formData.advanceReceivedMode === 'Bank' && advance > 0 && !formData.advanceBankId) {
+      setError('Please select a bank account for the advance received.');
+      return;
+    }
+
     const balance = invoiceTotal - advance;
 
     setLoading(true);
     try {
       const nowISO = new Date().toISOString();
+      const invoiceNumber = editing ? currentInvoice.invoiceNumber : nextInvoiceNumber;
+
       const invoiceData = {
         customerId: formData.customerId,
         customerName: selectedCustomer?.name || '',
@@ -686,9 +727,14 @@ const Invoice = () => {
         supplierId: formData.supplierId || '',
         airlineName: formData.airlineName || '',
         date: formData.date,
-        invoiceNumber: editing ? currentInvoice.invoiceNumber : nextInvoiceNumber,
+        invoiceNumber,
         advanceAmount: Number(advance.toFixed(2)),
         balanceAmount: Number(balance.toFixed(2)),
+        // ─── NEW fields ───
+        advanceReceivedMode: formData.advanceReceivedMode || 'Cash',
+        advanceBankId: formData.advanceReceivedMode === 'Bank' ? formData.advanceBankId : '',
+        advanceBankName: formData.advanceReceivedMode === 'Bank' ? formData.advanceBankName : '',
+        // ──────────────────
         additionalItems: formData.additionalItems,
         passengers: formData.passengers,
         items: cleanItems,
@@ -708,20 +754,78 @@ const Invoice = () => {
         docResourceType: formData.docResourceType || ''
       };
 
+      // 1️⃣ Save invoice first (need the ID)
+      let invoiceId;
       if (editing && currentInvoice) {
-        await updateDoc(doc(db, 'invoices', currentInvoice.id), invoiceData);
-        setError({ message: 'Invoice updated successfully!', severity: 'success' });
+        invoiceId = currentInvoice.id;
+        await updateDoc(doc(db, 'invoices', invoiceId), invoiceData);
       } else {
-        await addDoc(invoicesCollectionRef, invoiceData);
-        setError({ message: 'Invoice added successfully!', severity: 'success' });
+        const ref = await addDoc(invoicesCollectionRef, invoiceData);
+        invoiceId = ref.id;
       }
+
+      // 2️⃣ Sync bank receipt (advance received via Bank)
+      const oldLinkedReceiptId = editing ? (currentInvoice?.linkedReceiptId || '') : '';
+      let newLinkedReceiptId = '';
+
+      const wantsBankReceipt =
+        formData.advanceReceivedMode === 'Bank' &&
+        advance > 0 &&
+        Boolean(formData.advanceBankId);
+
+      if (wantsBankReceipt) {
+        const receiptData = {
+          bankId: formData.advanceBankId,
+          bankName: formData.advanceBankName || '',
+          amount: Number(advance.toFixed(2)),
+          date: formData.date,
+          customerId: formData.customerId,
+          customerName: selectedCustomer?.name || 'Customer',
+          receiptNo: `ADV-${invoiceNumber}`,
+          notes: `Advance received against Invoice ${invoiceNumber}`,
+          linkedInvoiceId: invoiceId,
+          linkedInvoiceNumber: invoiceNumber,
+          source: 'invoice_advance',
+          mode: 'Bank',
+          createdAt: oldLinkedReceiptId ? undefined : nowISO,
+          updatedAt: nowISO
+        };
+        // Remove undefined createdAt (don't overwrite original on update)
+        if (!receiptData.createdAt) delete receiptData.createdAt;
+
+        if (oldLinkedReceiptId) {
+          await updateDoc(doc(db, 'receipts', oldLinkedReceiptId), receiptData);
+          newLinkedReceiptId = oldLinkedReceiptId;
+        } else {
+          const rref = await addDoc(receiptsCollectionRef, receiptData);
+          newLinkedReceiptId = rref.id;
+        }
+      } else if (oldLinkedReceiptId) {
+        // Mode changed away from Bank / advance removed → delete old receipt
+        try {
+          await deleteDoc(doc(db, 'receipts', oldLinkedReceiptId));
+        } catch (e) {
+          console.warn('Failed to delete linked receipt:', e);
+        }
+        newLinkedReceiptId = '';
+      }
+
+      // 3️⃣ Persist linkedReceiptId if it changed
+      if (newLinkedReceiptId !== oldLinkedReceiptId) {
+        await updateDoc(doc(db, 'invoices', invoiceId), { linkedReceiptId: newLinkedReceiptId });
+      }
+
+      setError({
+        message: `Invoice ${editing ? 'updated' : 'added'} successfully${newLinkedReceiptId ? ' — bank entry synced' : ''}!`,
+        severity: 'success'
+      });
 
       const snap = await getDocs(query(invoicesCollectionRef, orderBy('invoiceNumber', 'desc')));
       setInvoices(snap.docs.map(d => ({ ...d.data(), id: d.id })));
       await resetForm();
     } catch (err) {
       console.error('Error saving invoice:', err);
-      setError(`Failed to ${editing ? 'update' : 'save'} invoice. File might be too large.`);
+      setError(`Failed to ${editing ? 'update' : 'save'} invoice. ${err.message || ''}`);
     } finally {
       setLoading(false);
     }
@@ -737,6 +841,9 @@ const Invoice = () => {
       supplierId: inv.supplierId || '',
       date: inv.date || format(new Date(), 'yyyy-MM-dd'),
       advanceAmount: inv.advanceAmount != null ? String(inv.advanceAmount) : '',
+      advanceReceivedMode: inv.advanceReceivedMode || 'Cash',   // NEW
+      advanceBankId: inv.advanceBankId || '',                   // NEW
+      advanceBankName: inv.advanceBankName || '',               // NEW
       airlineName: inv.airlineName || '',
       passengers: Array.isArray(inv.passengers) ? inv.passengers : [],
       additionalItems: Array.isArray(inv.additionalItems) ? inv.additionalItems : [],
@@ -776,6 +883,14 @@ const Invoice = () => {
   };
   const confirmDelete = async () => {
     try {
+      // NEW: also remove linked bank receipt
+      if (currentInvoice?.linkedReceiptId) {
+        try {
+          await deleteDoc(doc(db, 'receipts', currentInvoice.linkedReceiptId));
+        } catch (e) {
+          console.warn('Failed to delete linked receipt:', e);
+        }
+      }
       await deleteDoc(doc(db, 'invoices', currentInvoice.id));
       const snap = await getDocs(query(invoicesCollectionRef, orderBy('invoiceNumber', 'desc')));
       setInvoices(snap.docs.map(d => ({ ...d.data(), id: d.id })));
@@ -820,6 +935,8 @@ const Invoice = () => {
       date: formData.date,
       advanceAmount: advance,
       balanceAmount: balance,
+      advanceReceivedMode: formData.advanceReceivedMode || 'Cash',   // NEW
+      advanceBankName: formData.advanceBankName || '',               // NEW
       additionalItems: formData.additionalItems,
       passengers: formData.passengers,
       items: cleanItems,
@@ -945,7 +1062,7 @@ const Invoice = () => {
       pdf.setFont('helvetica', 'normal');
       pdf.text('For "TRAVELWINGS"', 150, bankY);
       try {
-         if (signatureBase64) pdf.addImage(signatureBase64, 'PNG', 145, bankY + 5, 35, 15);
+        if (signatureBase64) pdf.addImage(signatureBase64, 'PNG', 145, bankY + 5, 35, 15);
       } catch (e) { console.warn('Signature failed', e); }
       pdf.text('Authorised Signatory', 150, bankY + 25);
 
@@ -1046,7 +1163,6 @@ const Invoice = () => {
       '& fieldset': { borderColor: '#e0e0e0' },
       '&:hover fieldset': { borderColor: '#1976d2' },
     },
-    // forcefully remove spinners
     '& input[type=number]::-webkit-outer-spin-button, & input[type=number]::-webkit-inner-spin-button': {
       WebkitAppearance: 'none',
       margin: 0
@@ -1061,6 +1177,19 @@ const Invoice = () => {
     '&:hover': { bgcolor: '#1565c0' }, flexShrink: 0, textTransform: 'none',
     px: 2, whiteSpace: 'nowrap', minWidth: 'auto'
   };
+
+  // For select fallback — show saved bank name even if bank was deleted
+  const bankOptionsForSelect = useMemo(() => {
+    const arr = [...banks];
+    if (formData.advanceBankId && !banks.find(b => b.id === formData.advanceBankId)) {
+      arr.push({
+        id: formData.advanceBankId,
+        bankName: formData.advanceBankName || '(Deleted bank)',
+        accountNumber: ''
+      });
+    }
+    return arr;
+  }, [banks, formData.advanceBankId, formData.advanceBankName]);
 
   return (
     <Box sx={{ maxWidth: 1400, margin: '0 auto', pb: 4 }}>
@@ -1207,21 +1336,21 @@ const Invoice = () => {
               </Box>
             </Grid>
 
-            <Grid size={{ xs: 12, md: 6, lg: 4 }}>
+            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <CalendarToday fontSize="small" color="success" /> Date *
               </Typography>
               <TextField name="date" type="date" value={formData.date} onChange={handleHeaderChange} fullWidth sx={inputStyle} required InputLabelProps={{ shrink: true }} />
             </Grid>
 
-            <Grid size={{ xs: 12, md: 6, lg: 4 }}>
+            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <Flight fontSize="small" color="secondary" /> Airline/Provider Name
               </Typography>
               <TextField name="airlineName" value={formData.airlineName} onChange={handleHeaderChange} fullWidth placeholder="Enter airline or provider name" sx={inputStyle} />
             </Grid>
 
-            <Grid size={{ xs: 12, md: 6, lg: 4 }}>
+            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <AttachMoney fontSize="small" color="warning" /> Advance Amount (₹)
               </Typography>
@@ -1232,11 +1361,56 @@ const Invoice = () => {
                 onChange={handleHeaderChange}
                 fullWidth
                 placeholder="0.00"
-                sx={inputStyle} // <--- Uses the globally fixed inputStyle
+                sx={inputStyle}
                 inputProps={{ min: 0, step: 0.01 }}
-                helperText="Optional – must be a positive number. Balance is auto-calculated."
+                helperText="Optional – must be a positive number."
               />
             </Grid>
+
+            {/* ─── NEW: Advance Received Mode ─── */}
+            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
+              <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                <Payments fontSize="small" color="info" /> Advance Received Via
+              </Typography>
+              <FormControl fullWidth sx={inputStyle}>
+                <Select
+                  name="advanceReceivedMode"
+                  value={formData.advanceReceivedMode}
+                  onChange={handleHeaderChange}
+                  displayEmpty
+                >
+                  <MenuItem value="Cash">Cash</MenuItem>
+                  <MenuItem value="Bank">Bank Transfer</MenuItem>
+                </Select>
+              </FormControl>
+            </Grid>
+
+            {/* ─── NEW: Bank dropdown (shown only when mode = Bank) ─── */}
+            {formData.advanceReceivedMode === 'Bank' && (
+              <Grid size={{ xs: 12, md: 6, lg: 4 }}>
+                <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                  <AccountBalance fontSize="small" color="primary" /> Bank Account *
+                </Typography>
+                <FormControl fullWidth sx={inputStyle} required={advanceNeedsBank(totals, formData)}>
+                  <Select
+                    name="advanceBankId"
+                    value={formData.advanceBankId}
+                    onChange={handleBankSelect}
+                    displayEmpty
+                  >
+                    <MenuItem value=""><em>-- Select a bank --</em></MenuItem>
+                    {bankOptionsForSelect.map(b => (
+                      <MenuItem key={b.id} value={b.id}>
+                        {b.bankName}{b.accountNumber ? ` (••••${String(b.accountNumber).slice(-4)})` : ''}
+                      </MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+                <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: 'block' }}>
+                  This amount will appear as <strong>Credit</strong> in Bank Reconciliation for the selected account.
+                </Typography>
+              </Grid>
+            )}
           </Grid>
 
           {selectedCustomer && (
@@ -1387,11 +1561,11 @@ const Invoice = () => {
               {isExporting ? 'Exporting...' : 'Export PDF'}
             </Button>
 
-            <Button 
-              variant="outlined" 
+            <Button
+              variant="outlined"
               component="label"
-              disabled={loading || isUploadingDocument} 
-              startIcon={isUploadingDocument ? <CircularProgress size={18} /> : <CloudUpload />} 
+              disabled={loading || isUploadingDocument}
+              startIcon={isUploadingDocument ? <CircularProgress size={18} /> : <CloudUpload />}
               sx={{ textTransform: 'none', borderColor: '#9c27b0', color: '#9c27b0', px: 4, '&:hover': { borderColor: '#7b1fa2', bgcolor: '#f3e5f5' } }}
             >
               {isUploadingDocument ? 'Uploading...' : (formData.docName ? 'Change Document' : 'Upload Document')}
@@ -1414,7 +1588,7 @@ const Invoice = () => {
               {isPrinting ? 'Printing...' : 'Print'}
             </Button>
           </Box>
-          
+
           {formData.docName && (
             <Box sx={{ mt: 2, textAlign: 'right' }}>
               <Typography variant="caption" sx={{ color: 'success.main', fontWeight: 'bold' }}>
@@ -1479,7 +1653,22 @@ const Invoice = () => {
                         <Chip size="small" label={itemCount} color={itemCount > 1 ? 'primary' : 'default'} />
                       </TableCell>
                       <TableCell align="right" sx={{ fontWeight: 'bold' }}>{fmtINR(inv.totalAmount)}</TableCell>
-                      <TableCell align="right" sx={{ color: 'warning.main', fontWeight: 'bold' }}>{fmtINR(adv)}</TableCell>
+                      <TableCell align="right">
+                        <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+                          <Typography fontWeight="bold" sx={{ color: 'warning.main' }}>{fmtINR(adv)}</Typography>
+                          {adv > 0 && inv.advanceReceivedMode && (
+                            <Chip
+                              size="small"
+                              label={inv.advanceReceivedMode === 'Bank'
+                                ? `Bank${inv.advanceBankName ? ' · ' + inv.advanceBankName : ''}`
+                                : 'Cash'}
+                              color={inv.advanceReceivedMode === 'Bank' ? 'primary' : 'default'}
+                              variant="outlined"
+                              sx={{ mt: 0.5, fontSize: '0.65rem', height: 18 }}
+                            />
+                          )}
+                        </Box>
+                      </TableCell>
                       <TableCell align="right" sx={{ color: bal > 0 ? 'error.main' : 'success.main', fontWeight: 'bold' }}>{fmtINR(bal)}</TableCell>
                       <TableCell>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -1493,7 +1682,7 @@ const Invoice = () => {
                               <Delete fontSize="small" />
                             </IconButton>
                           </Tooltip>
-                          
+
                           <Tooltip title="Print Invoice">
                             <IconButton color="warning" onClick={() => triggerPrint(inv)} size="small" disabled={isPrinting}>
                               <Print fontSize="small" />
@@ -1530,6 +1719,11 @@ const Invoice = () => {
         <DialogTitle>Confirm Delete</DialogTitle>
         <DialogContent>
           <Typography>Are you sure you want to delete invoice #{currentInvoice?.invoiceNumber}?</Typography>
+          {currentInvoice?.linkedReceiptId && (
+            <Typography variant="body2" color="warning.main" sx={{ mt: 1, fontWeight: 'bold' }}>
+              ⚠️ The linked bank receipt entry (advance) will also be deleted.
+            </Typography>
+          )}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setDeleteDialogOpen(false)}>Cancel</Button>
@@ -1571,5 +1765,10 @@ const Invoice = () => {
     </Box>
   );
 };
+
+// Helper used by FormControl required prop — bank is required only when mode=Bank AND advance > 0
+function advanceNeedsBank(totals, formData) {
+  return formData.advanceReceivedMode === 'Bank' && (parseFloat(formData.advanceAmount) || 0) > 0;
+}
 
 export default Invoice;

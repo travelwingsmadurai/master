@@ -17,7 +17,8 @@ import {
 import {
   PictureAsPdf as PictureAsPdfIcon, Delete,
   AccountBalanceWallet, Person, Receipt,
-  CalendarToday, Add, Clear, Search, Save, Print, Visibility
+  CalendarToday, Add, Clear, Search, Save, Print, Visibility,
+  Warning
 } from '@mui/icons-material';
 
 const money = (value) => (Number(value) || 0).toFixed(2);
@@ -29,8 +30,14 @@ const dateValue = (value) => {
   if (value instanceof Date && !Number.isNaN(value.getTime())) {
     return format(value, 'yyyy-MM-dd');
   }
+  if (typeof value === 'object' && typeof value.seconds === 'number') {
+    return format(new Date(value.seconds * 1000), 'yyyy-MM-dd');
+  }
   return '';
 };
+
+// Normalize invoice numbers so "INV-123", "INV 123", "inv123" all match
+const normalizeInvoiceNo = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
 const Outstanding = () => {
   const today = format(new Date(), 'yyyy-MM-dd');
@@ -38,6 +45,7 @@ const Outstanding = () => {
   const [invoices, setInvoices] = useState([]);
   const [receipts, setReceipts] = useState([]);
   const [outstandings, setOutstandings] = useState([]);
+  const [cancellations, setCancellations] = useState([]);          // NEW
   const [selectedCustomer, setSelectedCustomer] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState(today);
@@ -103,29 +111,78 @@ const Outstanding = () => {
     const stopReceipts = onSnapshot(collection(db, 'receipts'), snap => {
       setReceipts(snap.docs.map(d => ({ ...d.data(), id: d.id })));
     }, e => console.error('Receipt listener error:', e));
+
+    // NEW: listen to cancellations (manual + invoice) so we can exclude matched invoices
+    const stopCancellations = onSnapshot(collection(db, 'cancellations'), snap => {
+      setCancellations(snap.docs.map(d => ({ ...d.data(), id: d.id })));
+    }, e => console.error('Cancellations listener error:', e));
+
     return () => {
       stopOutstandings();
       stopInvoices();
       stopReports();
       stopReceipts();
+      stopCancellations();
     };
   }, [fetchInitialData]);
+
+  /* ───────────────────────── MANUAL CANCELLATIONS ─────────────────────────
+     Manual cancellation entries are stored in the `cancellations` collection
+     by Cancellation.js with status = 'completed_manual'.
+     We exclude any invoice whose invoiceNumber matches a manual cancellation
+     (case-insensitive, punctuation-insensitive) from all outstanding views.
+  ────────────────────────────────────────────────────────────────────────── */
+
+  const manualCancellations = useMemo(
+    () => cancellations
+      .filter(c => c.status === 'completed_manual')
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
+    [cancellations]
+  );
+
+  // Map: normalizedInvoiceNumber -> manual cancellation record
+  const manualCancellationMap = useMemo(() => {
+    const map = new Map();
+    manualCancellations.forEach(mc => {
+      const key = normalizeInvoiceNo(mc.invoiceNumber);
+      if (key) map.set(key, mc);
+    });
+    return map;
+  }, [manualCancellations]);
+
+  const isInvoiceManuallyCancelled = useCallback((inv) => {
+    const key = normalizeInvoiceNo(inv?.invoiceNumber);
+    return !!key && manualCancellationMap.has(key);
+  }, [manualCancellationMap]);
+
+  const manualCancelledInvoiceNumbers = useMemo(
+    () => new Set(manualCancellationMap.keys()),
+    [manualCancellationMap]
+  );
+
+  const manualCancellationsTotalNetRefund = manualCancellations.reduce(
+    (sum, mc) => sum + (Number(mc.netRefundAmount) || 0), 0
+  );
+
+  /* ───────────────────────── OUTSTANDINGS ───────────────────────── */
 
   const consolidatedOutstandings = useMemo(() => {
     const map = new Map();
     [...outstandings]
+      // NEW: drop outstanding records whose invoice is manually cancelled
+      .filter(record => {
+        const inv = invoices.find(i => i.id === record.invoiceId);
+        if (!inv) return true;
+        return !isInvoiceManuallyCancelled(inv);
+      })
       .sort((a, b) => dateValue(a.date).localeCompare(dateValue(b.date)))
       .forEach(record => map.set(record.invoiceId, record));
     return [...map.values()];
-  }, [outstandings]);
+  }, [outstandings, invoices, isInvoiceManuallyCancelled]);
 
-  // ──────────────────────────────────────────────────────────────
-  // UPDATED: now includes the invoice's advanceAmount (money
-  // already collected when the invoice was created in Invoice.js).
-  // ──────────────────────────────────────────────────────────────
   const getInvoiceDue = (inv) => {
     const invoiceTotal = Math.max(0, Number(inv.totalAmount) || 0);
-    const advancePaid  = Math.max(0, Number(inv.advanceAmount) || 0); // from Invoice.js
+    const advancePaid  = Math.max(0, Number(inv.advanceAmount) || 0);
 
     const outstandingRecord = consolidatedOutstandings.find(o => o.invoiceId === inv.id);
     const outstandingPaid   = outstandingRecord ? Math.max(0, Number(outstandingRecord.amountPaid) || 0) : 0;
@@ -133,7 +190,6 @@ const Outstanding = () => {
       inv.paidAmount ?? inv.amountPaid ?? inv.receivedAmount ?? inv.totalPaid ?? 0
     ) || 0);
 
-    // Bill-wise receipt allocations (unchanged)
     let receiptAllocated = 0;
     receipts.forEach(receipt => {
       const allocationLists = Array.isArray(receipt.allocations) && receipt.allocations.length
@@ -154,9 +210,6 @@ const Outstanding = () => {
       });
     });
 
-    // All of these are cumulative "amount paid" figures from different sources.
-    // Take the max to avoid double-counting, but make sure the advance (which
-    // only lives on the invoice) is included alongside receipt allocations.
     const paid = Math.min(
       invoiceTotal,
       Math.max(outstandingPaid, invoicePaid, advancePaid + receiptAllocated)
@@ -175,6 +228,7 @@ const Outstanding = () => {
 
   const buildAllOutstandingRows = () => invoices
     .filter(inv => inv.status !== 'cancelled')
+    .filter(inv => !isInvoiceManuallyCancelled(inv))                 // NEW
     .map(inv => {
       const { paid, due } = getInvoiceDue(inv);
       const customer = customers.find(c => c.id === inv.customerId);
@@ -297,6 +351,7 @@ const Outstanding = () => {
         const invDate = dateValue(inv.date);
         return inv.customerId === selectedCustomer &&
           inv.status !== 'cancelled' &&
+          !isInvoiceManuallyCancelled(inv) &&                         // NEW
           invDate >= fromDate && invDate <= toDate;
       })
       .map(inv => {
@@ -310,7 +365,7 @@ const Outstanding = () => {
       })
       .filter(inv => inv.due > 0.009)
       .sort((a, b) => dateValue(a.date).localeCompare(dateValue(b.date)));
-  }, [selectedCustomer, fromDate, toDate, invoices, consolidatedOutstandings, receipts]);
+  }, [selectedCustomer, fromDate, toDate, invoices, consolidatedOutstandings, receipts, isInvoiceManuallyCancelled]);
 
   const totalDueShown = invoiceRows.reduce((sum, inv) => sum + inv.due, 0);
   const totalAllocated = invoiceRows.reduce(
@@ -441,6 +496,7 @@ const Outstanding = () => {
 
   const summary = invoices
     .filter(inv => inv.status !== 'cancelled')
+    .filter(inv => !isInvoiceManuallyCancelled(inv))                 // NEW
     .reduce((acc, inv) => {
       const { paid, due } = getInvoiceDue(inv);
       acc.total += Number(inv.totalAmount) || 0;
@@ -472,6 +528,19 @@ const Outstanding = () => {
 
       {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
       {success && <Alert severity="success" sx={{ mb: 2 }} onClose={() => setSuccess('')}>{success}</Alert>}
+
+      {/* Manual cancellations info banner */}
+      {manualCancellations.length > 0 && (
+        <Alert
+          severity="warning"
+          icon={<Warning />}
+          sx={{ mb: 2 }}
+        >
+          <strong>{manualCancellations.length}</strong> manual cancellation record(s) detected.
+          Any invoice matching these numbers is <strong>excluded</strong> from outstanding totals.
+          Total net refunds issued: <strong>₹{money(manualCancellationsTotalNetRefund)}</strong>.
+        </Alert>
+      )}
 
       <Paper elevation={0} sx={{ p: { xs: 2, md: 3 }, mb: 3, border: '1px solid #e0e0e0', borderRadius: 3 }}>
         <Box display="flex" alignItems="center" gap={2} mb={2}>
@@ -738,6 +807,78 @@ const Outstanding = () => {
             </TableContainer>
           </Box>
         )}
+
+        {/* ─── NEW: MANUAL CANCELLATIONS PANEL ─── */}
+        <Divider sx={{ my: 3 }} />
+        <Box display="flex" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={2} mb={2}>
+          <Box>
+            <Typography variant="h6" fontWeight="bold" color="#e65100">
+              <Warning sx={{ verticalAlign: 'middle', mr: 1 }} />
+              Manual Cancellations (Excluded from Outstanding)
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              Invoices with numbers matching these manual cancellations are automatically removed from all outstanding calculations.
+              Total net refunds issued: <strong>₹{money(manualCancellationsTotalNetRefund)}</strong>.
+            </Typography>
+          </Box>
+          <Chip
+            color={manualCancellations.length ? 'warning' : 'default'}
+            label={`${manualCancellations.length} record(s)`}
+          />
+        </Box>
+        <TableContainer component={Paper} variant="outlined" sx={{ borderColor: '#ffcc80' }}>
+          <Table size="small">
+            <TableHead sx={{ bgcolor: '#fff3e0' }}>
+              <TableRow>
+                <TableCell sx={{ fontWeight: 'bold' }}>Invoice No.</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }}>Customer</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }}>Cancellation Date</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }} align="right">Original Amount (₹)</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }} align="right">Refund (₹)</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }} align="right">Charges (₹)</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }} align="right">Net Refund (₹)</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }}>Reason</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }}>Status</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {manualCancellations.map(mc => (
+                <TableRow key={mc.id} hover>
+                  <TableCell><Typography fontWeight={600}>{mc.invoiceNumber || '-'}</Typography></TableCell>
+                  <TableCell>{mc.customerName || '-'}</TableCell>
+                  <TableCell>{dateValue(mc.refundDate) || '-'}</TableCell>
+                  <TableCell align="right">{money(mc.originalAmount)}</TableCell>
+                  <TableCell align="right">{money(mc.refundAmount)}</TableCell>
+                  <TableCell align="right">{money(mc.cancellationCharges)}</TableCell>
+                  <TableCell align="right" sx={{ color: 'error.main', fontWeight: 'bold' }}>
+                    {money(mc.netRefundAmount)}
+                  </TableCell>
+                  <TableCell>{mc.refundReason || '-'}</TableCell>
+                  <TableCell>
+                    <Chip size="small" color="warning" label="MANUAL" />
+                  </TableCell>
+                </TableRow>
+              ))}
+              {!manualCancellations.length && (
+                <TableRow>
+                  <TableCell colSpan={9} align="center" sx={{ py: 3, color: 'text.secondary' }}>
+                    No manual cancellation records yet.
+                  </TableCell>
+                </TableRow>
+              )}
+              {!!manualCancellations.length && (
+                <TableRow sx={{ bgcolor: '#fff8e1' }}>
+                  <TableCell colSpan={6} align="right" sx={{ fontWeight: 'bold' }}>TOTAL NET REFUNDS</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: 'error.main' }}>
+                    ₹{money(manualCancellationsTotalNetRefund)}
+                  </TableCell>
+                  <TableCell colSpan={2} />
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </TableContainer>
+
         <Divider sx={{ my: 3 }} />
         <Typography variant="h6" fontWeight="bold" mb={1}>Saved Outstanding Reports</Typography>
         <TableContainer component={Paper} variant="outlined">
@@ -778,22 +919,29 @@ const Outstanding = () => {
       </Paper>
 
       <Grid container spacing={2} sx={{ mb: 3 }}>
-        <Grid size={{ xs: 12, md: 4 }}>
+        <Grid size={{ xs: 12, md: 3 }}>
           <Paper elevation={0} sx={{ p: 2.5, border: '1px solid #e0e0e0', borderLeft: '5px solid #1976d2', borderRadius: 2 }}>
             <Typography variant="caption" color="text.secondary" fontWeight="bold">Total Invoiced</Typography>
             <Typography variant="h5" fontWeight={800}>₹{money(summary.total)}</Typography>
           </Paper>
         </Grid>
-        <Grid size={{ xs: 12, md: 4 }}>
+        <Grid size={{ xs: 12, md: 3 }}>
           <Paper elevation={0} sx={{ p: 2.5, border: '1px solid #e0e0e0', borderLeft: '5px solid #2e7d32', borderRadius: 2 }}>
             <Typography variant="caption" color="text.secondary" fontWeight="bold">Total Paid</Typography>
             <Typography variant="h5" fontWeight={800} color="success.main">₹{money(summary.paid)}</Typography>
           </Paper>
         </Grid>
-        <Grid size={{ xs: 12, md: 4 }}>
+        <Grid size={{ xs: 12, md: 3 }}>
           <Paper elevation={0} sx={{ p: 2.5, border: '1px solid #e0e0e0', borderLeft: '5px solid #d32f2f', borderRadius: 2 }}>
             <Typography variant="caption" color="text.secondary" fontWeight="bold">Total Outstanding</Typography>
             <Typography variant="h5" fontWeight={800} color="error.main">₹{money(summary.remaining)}</Typography>
+          </Paper>
+        </Grid>
+        <Grid size={{ xs: 12, md: 3 }}>
+          <Paper elevation={0} sx={{ p: 2.5, border: '1px solid #e0e0e0', borderLeft: '5px solid #e65100', borderRadius: 2 }}>
+            <Typography variant="caption" color="text.secondary" fontWeight="bold">Manually Cancelled</Typography>
+            <Typography variant="h5" fontWeight={800} color="#e65100">₹{money(manualCancellationsTotalNetRefund)}</Typography>
+            <Typography variant="caption" color="text.secondary">{manualCancellations.length} record(s)</Typography>
           </Paper>
         </Grid>
       </Grid>

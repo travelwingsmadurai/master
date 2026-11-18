@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { collection, getDocs } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import { jsPDF } from 'jspdf';
@@ -7,35 +7,64 @@ import { format } from 'date-fns';
 import {
   Box, Button, Typography, Table, TableBody, TableCell, TableContainer,
   TableHead, TableRow, Paper, CircularProgress, Alert, TextField,
-  Autocomplete, Grid, Avatar, Divider,
+  Autocomplete, Grid, Avatar, Divider, Snackbar, Chip,
 } from '@mui/material';
-import { PictureAsPdf, FilterAlt, Lock } from '@mui/icons-material';
+import { PictureAsPdf, FilterAlt, Lock, Clear } from '@mui/icons-material';
 
 /* ---------- helpers ---------- */
-const norm = (s) => String(s ?? '').trim().toLowerCase();
 
+/**
+ * Normalizes any date-like value into 'yyyy-MM-dd'.
+ * Handles: Firestore Timestamp (.toDate), plain { seconds, nanoseconds },
+ * JS Date, number (ms), and string in many formats.
+ * Returns '' only when the value is truly empty/unparseable.
+ */
 const safeDate = (v) => {
-  if (!v) return '';
+  if (v === null || v === undefined || v === '') return '';
   try {
-    if (typeof v === 'object' && typeof v.toDate === 'function') {
-      return format(v.toDate(), 'yyyy-MM-dd');
+    if (typeof v === 'object') {
+      // Firestore Timestamp
+      if (typeof v.toDate === 'function') {
+        const d = v.toDate();
+        if (d instanceof Date && !Number.isNaN(d.getTime())) return format(d, 'yyyy-MM-dd');
+      }
+      // Plain { seconds, nanoseconds }
+      if (typeof v.seconds === 'number') {
+        const d = new Date(v.seconds * 1000);
+        if (!Number.isNaN(d.getTime())) return format(d, 'yyyy-MM-dd');
+      }
+      // JS Date
+      if (v instanceof Date) {
+        if (!Number.isNaN(v.getTime())) return format(v, 'yyyy-MM-dd');
+      }
     }
-    if (v instanceof Date) return format(v, 'yyyy-MM-dd');
+    if (typeof v === 'number') {
+      const d = new Date(v);
+      if (!Number.isNaN(d.getTime())) return format(d, 'yyyy-MM-dd');
+    }
     if (typeof v === 'string') {
       const s = v.trim();
+      if (!s) return '';
+      // yyyy-mm-dd or yyyy/mm/dd
       let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
       if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+      // dd-mm-yyyy or dd/mm/yyyy
       m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
       if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+      // Fallback: let Date parse it
       const d = new Date(s);
       if (!Number.isNaN(d.getTime())) return format(d, 'yyyy-MM-dd');
-      return s.substring(0, 10);
+      // Last resort: first 10 chars if they look like yyyy-mm-dd
+      if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.substring(0, 10);
+      return '';
     }
-    return format(new Date(v), 'yyyy-MM-dd');
+    return '';
   } catch {
     return '';
   }
 };
+
+const norm = (s) => String(s ?? '').trim().toLowerCase();
 
 const money = (v) =>
   (Number(v) || 0).toLocaleString('en-IN', {
@@ -58,14 +87,19 @@ const ProfitLedger = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [snackbar, setSnackbar] = useState({ open: false, message: '', severity: 'success' });
 
   const [selectedSupplier, setSelectedSupplier] = useState(null);
   const [supplierSearch, setSupplierSearch] = useState('');
 
+  // Default window: last 1 month → today
   const [dateRange, setDateRange] = useState({
     startDate: format(new Date(new Date().setMonth(new Date().getMonth() - 1)), 'yyyy-MM-dd'),
     endDate: format(new Date(), 'yyyy-MM-dd'),
   });
+
+  const showSnackbar = (message, severity = 'success') =>
+    setSnackbar({ open: true, message, severity });
 
   const handleLogin = (e) => {
     e.preventDefault();
@@ -95,12 +129,19 @@ const ProfitLedger = () => {
         const x = d.data();
         const amount = Number(x.totalAmount ?? x.ticketPrice) || 0;
         const supplierAmount = Number(x.airlinePayable) || 0;
+        // Try multiple date fields in priority order
+        const rawDate = x.date || x.createdAt || x.updatedAt;
+        const normalized = safeDate(rawDate);
+        if (!normalized) {
+          // Helpful for debugging, remove in production if noisy
+          console.warn('[ProfitLedger] Invoice without a parsable date:', d.id, x.invoiceNumber, rawDate);
+        }
         return {
           id: d.id,
           invoiceNumber: x.invoiceNumber || 'N/A',
           customerName: x.customerName || '',
           ticketType: x.ticketType || '',
-          date: safeDate(x.date || x.createdAt),
+          date: normalized,
           supplierId: x.supplierId || '',
           supplierName: x.airlineName || x.supplierName || '',
           amount,
@@ -111,12 +152,13 @@ const ProfitLedger = () => {
 
       const voucherData = voucherSnap.docs.map((d) => {
         const x = d.data();
+        const rawDate = x.date || x.createdAt;
         return {
           id: d.id,
           supplierId: x.supplierId || '',
           supplierName: x.supplierName || x.airlineName || '',
           voucherNo: x.voucherNo || 'N/A',
-          date: safeDate(x.date),
+          date: safeDate(rawDate),
           amount: Number(x.amount) || 0,
           paymentMethod: x.paymentMethod || '',
         };
@@ -146,8 +188,8 @@ const ProfitLedger = () => {
     if (authenticated) fetchData();
   }, [authenticated, fetchData]);
 
-  /* ---------- supplier match ---------- */
-  const matchesSupplier = (item) => {
+  /* ---------- supplier match (memoized) ---------- */
+  const matchesSupplier = useCallback((item) => {
     if (!selectedSupplier) return true;
     const selIds = [selectedSupplier.id, selectedSupplier.legacyId].filter(Boolean).map(String);
     const itemId = String(item.supplierId || '');
@@ -155,28 +197,47 @@ const ProfitLedger = () => {
     const selName = norm(supplierLabel(selectedSupplier));
     const itemName = norm(item.supplierName);
     return !!selName && itemName === selName;
-  };
+  }, [selectedSupplier]);
 
-  /* ---------- filtered lists ---------- */
-  const filteredInvoices = invoices.filter(
-    (entry) => !!entry.date && entry.date >= dateRange.startDate && entry.date <= dateRange.endDate && matchesSupplier(entry)
-  );
+  /* ---------- filtered lists (memoized) ---------- */
+  const filteredInvoices = useMemo(() => {
+    const { startDate, endDate } = dateRange;
+    if (!startDate || !endDate) return [];
+    return invoices.filter((entry) => {
+      if (!entry.date) return false;
+      if (entry.date < startDate) return false;
+      if (entry.date > endDate) return false;
+      return matchesSupplier(entry);
+    });
+  }, [invoices, dateRange, matchesSupplier]);
 
-  const filteredVouchers = vouchers.filter(
-    (voucher) => !!voucher.date && voucher.date >= dateRange.startDate && voucher.date <= dateRange.endDate && matchesSupplier(voucher)
-  );
+  const filteredVouchers = useMemo(() => {
+    const { startDate, endDate } = dateRange;
+    if (!startDate || !endDate) return [];
+    return vouchers.filter((voucher) => {
+      if (!voucher.date) return false;
+      if (voucher.date < startDate) return false;
+      if (voucher.date > endDate) return false;
+      return matchesSupplier(voucher);
+    });
+  }, [vouchers, dateRange, matchesSupplier]);
 
   /* ---------- group vouchers ---------- */
-  const voucherGroups = {};
-  filteredVouchers.forEach((voucher) => {
-    const keys = new Set();
-    if (voucher.supplierId) keys.add(`id:${String(voucher.supplierId)}`);
-    if (voucher.supplierName) keys.add(`name:${norm(voucher.supplierName)}`);
-    if (!keys.size) keys.add('unknown');
-    keys.forEach((k) => { (voucherGroups[k] ||= []).push(voucher); });
-  });
+  const voucherGroups = useMemo(() => {
+    const groups = {};
+    filteredVouchers.forEach((voucher) => {
+      const keys = new Set();
+      if (voucher.supplierId) keys.add(`id:${String(voucher.supplierId)}`);
+      if (voucher.supplierName) keys.add(`name:${norm(voucher.supplierName)}`);
+      if (!keys.size) keys.add('unknown');
+      keys.forEach((k) => {
+        (groups[k] ||= []).push(voucher);
+      });
+    });
+    return groups;
+  }, [filteredVouchers]);
 
-  const getVouchersForInvoice = (invoice) => {
+  const getVouchersForInvoice = useCallback((invoice) => {
     const out = [];
     const seen = new Set();
     const keys = [];
@@ -184,11 +245,14 @@ const ProfitLedger = () => {
     if (invoice.supplierName) keys.push(`name:${norm(invoice.supplierName)}`);
     keys.forEach((k) => {
       (voucherGroups[k] || []).forEach((v) => {
-        if (!seen.has(v.id)) { seen.add(v.id); out.push(v); }
+        if (!seen.has(v.id)) {
+          seen.add(v.id);
+          out.push(v);
+        }
       });
     });
     return out;
-  };
+  }, [voucherGroups]);
 
   /* ---------- totals ---------- */
   const totalAmount = filteredInvoices.reduce((s, x) => s + x.amount, 0);
@@ -199,11 +263,21 @@ const ProfitLedger = () => {
 
   /* ---------- actions ---------- */
   const applyFilters = () => {
-    if (!dateRange.startDate || !dateRange.endDate || dateRange.startDate > dateRange.endDate) {
-      setError('Please select a valid date range.');
+    if (!dateRange.startDate || !dateRange.endDate) {
+      setError('Please select both a start and end date.');
+      showSnackbar('Please select both a start and end date.', 'error');
+      return;
+    }
+    if (dateRange.startDate > dateRange.endDate) {
+      setError('Start date cannot be after end date.');
+      showSnackbar('Start date cannot be after end date.', 'error');
       return;
     }
     setError(null);
+    showSnackbar(
+      `Filter applied — ${filteredInvoices.length} invoice${filteredInvoices.length === 1 ? '' : 's'} matched.`,
+      'success'
+    );
   };
 
   const resetFilters = () => {
@@ -214,27 +288,26 @@ const ProfitLedger = () => {
       endDate: format(new Date(), 'yyyy-MM-dd'),
     });
     setError(null);
+    showSnackbar('Filters reset to last 1 month.', 'info');
   };
 
-  /* ---------- PDF EXPORT (Beautiful Grid Layout) ---------- */
+  const clearDateRange = () => {
+    setDateRange({ startDate: '', endDate: '' });
+    setError(null);
+  };
+
+  /* ---------- PDF EXPORT ---------- */
   const exportToPDF = () => {
     setIsExporting(true);
     try {
-      const doc = new jsPDF({
-        orientation: 'landscape',
-        unit: 'mm',
-        format: 'a4',
-      });
-
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
       const pageHeight = doc.internal.pageSize.getHeight();
       const margin = 10;
 
-      // --- 1. Header Background ---
-      doc.setFillColor(21, 71, 125); // Dark Blue
+      doc.setFillColor(21, 71, 125);
       doc.rect(0, 0, pageWidth, 28, 'F');
 
-      // --- 2. Header Text ---
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(18);
       doc.setTextColor(255, 255, 255);
@@ -242,23 +315,26 @@ const ProfitLedger = () => {
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9);
-      doc.text(`Period: ${dateRange.startDate} to ${dateRange.endDate}`, pageWidth / 2, 19, { align: 'center' });
-      doc.text(`Supplier: ${selectedSupplier ? supplierLabel(selectedSupplier) : 'All Suppliers'}`, pageWidth / 2, 24, { align: 'center' });
+      doc.text(
+        `Period: ${dateRange.startDate || '—'} to ${dateRange.endDate || '—'}`,
+        pageWidth / 2, 19, { align: 'center' }
+      );
+      doc.text(
+        `Supplier: ${selectedSupplier ? supplierLabel(selectedSupplier) : 'All Suppliers'}`,
+        pageWidth / 2, 24, { align: 'center' }
+      );
 
-      // --- 3. Main Data Table ---
       const head = [[
-        'Date', 'Invoice #', 'Customer', 'Supplier', 
-        'Voucher Details', 'Supplier Amt (Rs.)', 
-        'Bill Amt (Rs.)', 'Earnings (Rs.)'
+        'Date', 'Invoice #', 'Customer', 'Supplier',
+        'Voucher Details', 'Supplier Amt (Rs.)',
+        'Bill Amt (Rs.)', 'Earnings (Rs.)',
       ]];
 
       const body = filteredInvoices.map((entry) => {
         const list = getVouchersForInvoice(entry);
-        // Format vouchers neatly inside the cell
         const voucherDetails = list.length
           ? list.map((v) => `#${v.voucherNo} (Rs.${money(v.amount)})`).join('\n')
           : '-';
-
         return [
           entry.date || '-',
           String(entry.invoiceNumber || '-'),
@@ -272,8 +348,7 @@ const ProfitLedger = () => {
       });
 
       autoTable(doc, {
-        head,
-        body,
+        head, body,
         startY: 32,
         margin: { left: margin, right: margin, bottom: 20 },
         theme: 'grid',
@@ -293,9 +368,7 @@ const ProfitLedger = () => {
           halign: 'center',
           lineWidth: 0.2,
         },
-        alternateRowStyles: {
-          fillColor: [245, 249, 255],
-        },
+        alternateRowStyles: { fillColor: [245, 249, 255] },
         columnStyles: {
           0: { cellWidth: 22, halign: 'center' },
           1: { cellWidth: 30, halign: 'left' },
@@ -307,51 +380,40 @@ const ProfitLedger = () => {
           7: { cellWidth: 25, halign: 'right', fontStyle: 'bold' },
         },
         didParseCell: (data) => {
-          // Color the Earnings column
           if (data.section === 'body' && data.column.index === 7) {
             const val = parseFloat(String(data.cell.raw).replace(/,/g, ''));
-            if (val < 0) {
-              data.cell.styles.textColor = [183, 28, 28]; // Red for negative
-            } else {
-              data.cell.styles.textColor = [27, 112, 67]; // Green for positive
-            }
+            data.cell.styles.textColor = val < 0 ? [183, 28, 28] : [27, 112, 67];
           }
         },
         didDrawPage: (data) => {
-          // Footer
           doc.setDrawColor(200, 200, 200);
           doc.setLineWidth(0.3);
           doc.line(margin, pageHeight - 12, pageWidth - margin, pageHeight - 12);
-          
           doc.setFontSize(8);
           doc.setTextColor(120, 120, 120);
           doc.text('Travelwings | Profit Ledger', margin, pageHeight - 6);
           doc.text(`Page ${data.pageNumber}`, pageWidth - margin, pageHeight - 6, { align: 'right' });
-        }
+        },
       });
 
-      // --- 4. Summary Section ---
       let finalY = doc.lastAutoTable.finalY + 10;
       if (finalY + 40 > pageHeight - 15) {
         doc.addPage();
         finalY = 15;
       }
 
-      const summaryHead = [['OVERALL CALCULATION', 'AMOUNT (Rs.)']];
-      const summaryBody = [
-        ['Total Bill Earnings', money(totalAmount)],
-        ['Total Supplier Amount', money(totalSupplierAmount)],
-        ['Total Voucher Amount', money(totalVoucherAmount)],
-        ['Overall Earnings (Bill - Supplier)', money(totalProfit)],
-        ['Net Payable to Supplier (Voucher - Supplier)', money(voucherDifference)],
-      ];
-
       autoTable(doc, {
-        head: summaryHead,
-        body: summaryBody,
+        head: [['OVERALL CALCULATION', 'AMOUNT (Rs.)']],
+        body: [
+          ['Total Bill Earnings', money(totalAmount)],
+          ['Total Supplier Amount', money(totalSupplierAmount)],
+          ['Total Voucher Amount', money(totalVoucherAmount)],
+          ['Overall Earnings (Bill - Supplier)', money(totalProfit)],
+          ['Net Payable to Supplier (Voucher - Supplier)', money(voucherDifference)],
+        ],
         startY: finalY,
         margin: { left: margin },
-        tableWidth: 140, // Keep summary box reasonably sized
+        tableWidth: 140,
         theme: 'grid',
         styles: {
           font: 'helvetica',
@@ -371,24 +433,27 @@ const ProfitLedger = () => {
           1: { cellWidth: 45, halign: 'right', fontStyle: 'bold' },
         },
         didParseCell: (data) => {
-          // Highlight the final row (Net Payable)
           if (data.section === 'body' && data.row.index === 4) {
-            data.cell.styles.fillColor = [225, 245, 230]; // Light green
+            data.cell.styles.fillColor = [225, 245, 230];
             data.cell.styles.textColor = [21, 87, 36];
           }
-        }
+        },
       });
 
-      doc.save(`profit_ledger_${dateRange.startDate}_to_${dateRange.endDate}.pdf`);
+      doc.save(`profit_ledger_${dateRange.startDate || 'start'}_to_${dateRange.endDate || 'end'}.pdf`);
+      showSnackbar('PDF exported successfully.', 'success');
     } catch (err) {
       console.error('PDF export error:', err);
       setError('Failed to export PDF. Check if jspdf-autotable is installed.');
+      showSnackbar('PDF export failed.', 'error');
     } finally {
       setIsExporting(false);
     }
   };
 
-  const inputStyle = { '& .MuiOutlinedInput-root': { borderRadius: 2, backgroundColor: '#fff' } };
+  const inputStyle = {
+    '& .MuiOutlinedInput-root': { borderRadius: 2, backgroundColor: '#fff' },
+  };
 
   /* ---------- login gate ---------- */
   if (!authenticated) {
@@ -401,8 +466,11 @@ const ProfitLedger = () => {
           <Typography variant="h5" fontWeight="bold">Profit Ledger Access</Typography>
           <Typography color="text.secondary" sx={{ mb: 3 }}>This page is restricted to the owner only.</Typography>
           <form onSubmit={handleLogin}>
-            <TextField fullWidth label="Enter Password" type="password" value={password}
-              onChange={(e) => setPassword(e.target.value)} sx={{ mb: 2, ...inputStyle }} />
+            <TextField
+              fullWidth label="Enter Password" type="password" value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              sx={{ mb: 2, ...inputStyle }}
+            />
             {authError && <Alert severity="error" sx={{ mb: 2 }}>{authError}</Alert>}
             <Button fullWidth type="submit" variant="contained" disabled={!password}>Unlock Ledger</Button>
           </form>
@@ -412,6 +480,11 @@ const ProfitLedger = () => {
   }
 
   /* ---------- main UI ---------- */
+  const hasActiveFilter = Boolean(dateRange.startDate || dateRange.endDate);
+  const rangeValid =
+    !dateRange.startDate || !dateRange.endDate ||
+    dateRange.startDate <= dateRange.endDate;
+
   return (
     <Box sx={{ maxWidth: 1600, mx: 'auto', pb: 5 }}>
       <Paper sx={{ p: 3, mb: 3, borderRadius: 3, background: 'linear-gradient(90deg,#e3f2fd,#bbdefb)' }}>
@@ -438,28 +511,61 @@ const ProfitLedger = () => {
               onChange={(e, value) => setSelectedSupplier(value)}
               isOptionEqualToValue={(a, b) => a.id === b.id}
               renderInput={(params) => (
-                <TextField {...params} label="Search Supplier Name" placeholder="Select supplier" sx={inputStyle} />
+                <TextField
+                  {...params}
+                  label="Search Supplier Name"
+                  placeholder="Select supplier"
+                  sx={inputStyle}
+                />
               )}
             />
           </Grid>
           <Grid size={{ xs: 12, md: 3 }}>
-            <TextField fullWidth type="date" label="Start Date" InputLabelProps={{ shrink: true }}
+            <TextField
+              fullWidth
+              type="date"
+              label="Start Date"
+              InputLabelProps={{ shrink: true }}
               value={dateRange.startDate}
-              onChange={(e) => setDateRange({ ...dateRange, startDate: e.target.value })}
-              sx={inputStyle} />
+              onChange={(e) => setDateRange((prev) => ({ ...prev, startDate: e.target.value }))}
+              sx={inputStyle}
+              error={!rangeValid}
+              helperText={!rangeValid ? 'Start after end' : ' '}
+            />
           </Grid>
           <Grid size={{ xs: 12, md: 3 }}>
-            <TextField fullWidth type="date" label="End Date" InputLabelProps={{ shrink: true }}
+            <TextField
+              fullWidth
+              type="date"
+              label="End Date"
+              InputLabelProps={{ shrink: true }}
               value={dateRange.endDate}
-              onChange={(e) => setDateRange({ ...dateRange, endDate: e.target.value })}
-              sx={inputStyle} />
+              onChange={(e) => setDateRange((prev) => ({ ...prev, endDate: e.target.value }))}
+              sx={inputStyle}
+              error={!rangeValid}
+              helperText={!rangeValid ? 'End before start' : ' '}
+            />
           </Grid>
           <Grid size={{ xs: 12, md: 2 }}>
-            <Button fullWidth variant="contained" onClick={applyFilters} sx={{ height: 56 }}>Apply</Button>
+            <Button fullWidth variant="contained" onClick={applyFilters} sx={{ height: 56 }}>
+              Apply
+            </Button>
           </Grid>
           <Grid size={{ xs: 12 }}>
-            <Button onClick={resetFilters}>Reset Filters</Button>
-            <Button onClick={fetchData} disabled={loading} sx={{ ml: 1 }}>Refresh Data</Button>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+              <Button onClick={resetFilters} startIcon={<Clear />}>Reset Filters</Button>
+              <Button onClick={fetchData} disabled={loading}>Refresh Data</Button>
+              {hasActiveFilter && (
+                <Chip
+                  size="small"
+                  color="primary"
+                  variant="outlined"
+                  label={`Range: ${dateRange.startDate || '—'} → ${dateRange.endDate || '—'}`}
+                  onDelete={clearDateRange}
+                  sx={{ ml: 'auto' }}
+                />
+              )}
+            </Box>
           </Grid>
         </Grid>
       </Paper>
@@ -486,10 +592,19 @@ const ProfitLedger = () => {
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 2, mb: 3 }}>
           <Box>
             <Typography variant="h5" fontWeight="bold">Profit Records</Typography>
-            <Typography color="text.secondary" variant="body2">{filteredInvoices.length} invoice records</Typography>
+            <Typography color="text.secondary" variant="body2">
+              Showing {filteredInvoices.length} of {invoices.length} invoice records
+              {selectedSupplier ? ` · Supplier: ${supplierLabel(selectedSupplier)}` : ''}
+              {hasActiveFilter ? ` · ${dateRange.startDate || '…'} → ${dateRange.endDate || '…'}` : ''}
+            </Typography>
           </Box>
-          <Button variant="contained" color="success" startIcon={<PictureAsPdf />}
-            onClick={exportToPDF} disabled={isExporting || filteredInvoices.length === 0}>
+          <Button
+            variant="contained"
+            color="success"
+            startIcon={<PictureAsPdf />}
+            onClick={exportToPDF}
+            disabled={isExporting || filteredInvoices.length === 0}
+          >
             {isExporting ? 'Exporting...' : 'Export PDF'}
           </Button>
         </Box>
@@ -498,21 +613,28 @@ const ProfitLedger = () => {
           <Table sx={{ minWidth: 1250 }}>
             <TableHead sx={{ bgcolor: '#e3f2fd' }}>
               <TableRow>
-                {['Date', 'Invoice #', 'Customer', 'Supplier', 'Payment Voucher Details',
-                  'Supplier Amount (₹)', 'Bill Amount (₹)', 'Earnings (₹)'].map((h) => (
+                {[
+                  'Date', 'Invoice #', 'Customer', 'Supplier',
+                  'Payment Voucher Details', 'Supplier Amount (₹)',
+                  'Bill Amount (₹)', 'Earnings (₹)',
+                ].map((h) => (
                   <TableCell key={h} sx={{ fontWeight: 'bold' }}>{h}</TableCell>
                 ))}
               </TableRow>
             </TableHead>
             <TableBody>
               {loading ? (
-                <TableRow><TableCell colSpan={8} align="center" sx={{ py: 5 }}><CircularProgress /></TableCell></TableRow>
+                <TableRow>
+                  <TableCell colSpan={8} align="center" sx={{ py: 5 }}>
+                    <CircularProgress />
+                  </TableCell>
+                </TableRow>
               ) : filteredInvoices.length > 0 ? (
                 filteredInvoices.map((entry) => {
                   const supplierVouchers = getVouchersForInvoice(entry);
                   return (
                     <TableRow key={entry.id} hover>
-                      <TableCell>{entry.date}</TableCell>
+                      <TableCell>{entry.date || '-'}</TableCell>
                       <TableCell><Typography fontWeight="bold">{entry.invoiceNumber}</Typography></TableCell>
                       <TableCell>{entry.customerName || '-'}</TableCell>
                       <TableCell>{entry.supplierName || '-'}</TableCell>
@@ -531,14 +653,23 @@ const ProfitLedger = () => {
                       </TableCell>
                       <TableCell align="right">₹{money(entry.supplierAmount)}</TableCell>
                       <TableCell align="right">₹{money(entry.amount)}</TableCell>
-                      <TableCell align="right" sx={{ fontWeight: 'bold', color: entry.profit >= 0 ? 'success.main' : 'error.main' }}>
+                      <TableCell
+                        align="right"
+                        sx={{ fontWeight: 'bold', color: entry.profit >= 0 ? 'success.main' : 'error.main' }}
+                      >
                         ₹{money(entry.profit)}
                       </TableCell>
                     </TableRow>
                   );
                 })
               ) : (
-                <TableRow><TableCell colSpan={8} align="center" sx={{ py: 5 }}>No records found for the selected filters.</TableCell></TableRow>
+                <TableRow>
+                  <TableCell colSpan={8} align="center" sx={{ py: 5 }}>
+                    {hasActiveFilter
+                      ? 'No records found in the selected date range.'
+                      : 'No records found. Try widening the date range.'}
+                  </TableCell>
+                </TableRow>
               )}
             </TableBody>
           </Table>
@@ -571,12 +702,32 @@ const ProfitLedger = () => {
                 Final difference between voucher payments and invoice supplier costs
               </Typography>
             </Box>
-            <Typography variant="h5" fontWeight="bold" color={voucherDifference >= 0 ? 'success.main' : 'error.main'}>
+            <Typography
+              variant="h5"
+              fontWeight="bold"
+              color={voucherDifference >= 0 ? 'success.main' : 'error.main'}
+            >
               ₹{money(voucherDifference)}
             </Typography>
           </Box>
         </Paper>
       </Paper>
+
+      {/* Global snackbar for filter feedback */}
+      <Snackbar
+        open={snackbar.open}
+        autoHideDuration={3500}
+        onClose={() => setSnackbar((p) => ({ ...p, open: false }))}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      >
+        <Alert
+          severity={snackbar.severity}
+          onClose={() => setSnackbar((p) => ({ ...p, open: false }))}
+          sx={{ width: '100%' }}
+        >
+          {snackbar.message}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 };

@@ -1,5 +1,5 @@
 // src/pages/BankManagement.js
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Box, Typography, Paper, Button, TextField, Table, TableBody,
   TableCell, TableContainer, TableHead, TableRow, Dialog, DialogTitle,
@@ -19,22 +19,22 @@ const BankManagement = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState('');
-  
+
   // Search state
   const [searchTerm, setSearchTerm] = useState('');
-  
+
   // Dialog state
   const [openDialog, setOpenDialog] = useState(false);
   const [editingId, setEditingId] = useState(null);
-  
+
   // Split Opening Balance into Credit and Debit
-  const [formData, setFormData] = useState({ 
-    bankName: '', 
-    accountNumber: '', 
-    openingCredit: '', 
-    openingDebit: '' 
+  const [formData, setFormData] = useState({
+    bankName: '',
+    accountNumber: '',
+    openingCredit: '',
+    openingDebit: ''
   });
-  
+
   // Visibility state for masked accounts
   const [visibleAccounts, setVisibleAccounts] = useState({});
 
@@ -42,6 +42,10 @@ const BankManagement = () => {
   const [statementBankId, setStatementBankId] = useState('');
   const [statementTxns, setStatementTxns] = useState([]);
   const [statementLoading, setStatementLoading] = useState(false);
+
+  // ─── NEW: Date Range Filter ───
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
 
   const banksCollectionRef = collection(db, 'banks');
 
@@ -69,18 +73,18 @@ const BankManagement = () => {
     setSuccess('');
     if (bank) {
       setEditingId(bank.id);
-      
+
       // Backwards compatibility for older banks that only had a single 'openingBalance'
       let creditVal = bank.openingCredit;
       let debitVal = bank.openingDebit;
-      
+
       if (creditVal === undefined && debitVal === undefined) {
         if (bank.openingBalance > 0) creditVal = bank.openingBalance;
         if (bank.openingBalance < 0) debitVal = Math.abs(bank.openingBalance);
       }
 
-      setFormData({ 
-        bankName: bank.bankName, 
+      setFormData({
+        bankName: bank.bankName,
         accountNumber: bank.accountNumber,
         openingCredit: creditVal ? String(creditVal) : '',
         openingDebit: debitVal ? String(debitVal) : ''
@@ -108,7 +112,7 @@ const BankManagement = () => {
     const accClean = formData.accountNumber.trim();
     const opCredit = parseFloat(formData.openingCredit) || 0;
     const opDebit = parseFloat(formData.openingDebit) || 0;
-    
+
     // Net opening balance = Credit - Debit
     const netOpening = opCredit - opDebit;
 
@@ -117,9 +121,9 @@ const BankManagement = () => {
       return;
     }
 
-    const isDuplicate = banks.some(b => 
-      (b.bankName.toLowerCase() === nameClean.toLowerCase() || 
-       b.accountNumber === accClean) && 
+    const isDuplicate = banks.some(b =>
+      (b.bankName.toLowerCase() === nameClean.toLowerCase() ||
+        b.accountNumber === accClean) &&
       b.id !== editingId
     );
 
@@ -152,7 +156,7 @@ const BankManagement = () => {
       }
       handleCloseDialog();
       fetchBanks();
-      
+
       // If the updated bank is currently selected in the statement, refresh it
       if (statementBankId === editingId) {
         handleStatementBankChange({ target: { value: editingId } });
@@ -169,7 +173,7 @@ const BankManagement = () => {
     try {
       const q = query(collection(db, 'bankLedger'), where('bankId', '==', id));
       const snap = await getDocs(q);
-      
+
       const qName = query(collection(db, 'bankLedger'), where('bankName', '==', bankName));
       const snapName = await getDocs(qName);
 
@@ -183,7 +187,7 @@ const BankManagement = () => {
       setSuccess('Bank deleted successfully.');
       setError(null);
       fetchBanks();
-      
+
       if (statementBankId === id) {
         setStatementBankId('');
         setStatementTxns([]);
@@ -214,7 +218,7 @@ const BankManagement = () => {
   const handleStatementBankChange = async (e) => {
     const bankId = e.target.value;
     setStatementBankId(bankId);
-    
+
     if (!bankId) {
       setStatementTxns([]);
       return;
@@ -223,7 +227,7 @@ const BankManagement = () => {
     setStatementLoading(true);
     try {
       const selectedBank = banks.find(b => b.id === bankId);
-      
+
       // Fetch Credits (Receipts)
       const qReceipts = query(collection(db, 'receipts'), where('bankId', '==', bankId));
       const receiptsSnap = await getDocs(qReceipts);
@@ -258,10 +262,10 @@ const BankManagement = () => {
 
       // Combine, Sort by Date, and Calculate Running Balance starting from Net Opening Balance
       const combined = [...receipts, ...vouchers].sort((a, b) => new Date(a.date) - new Date(b.date));
-      
+
       // Fallback in case older bank doesn't have Credit/Debit fields
       const initialOpBal = (Number(selectedBank?.openingCredit) || 0) - (Number(selectedBank?.openingDebit) || 0) || Number(selectedBank?.openingBalance) || 0;
-      
+
       let currentBalance = initialOpBal;
       const withBalances = combined.map(txn => {
         currentBalance += (txn.credit - txn.debit);
@@ -277,13 +281,62 @@ const BankManagement = () => {
     }
   };
 
-  const totalCredit = statementTxns.reduce((sum, t) => sum + t.credit, 0);
-  const totalDebit = statementTxns.reduce((sum, t) => sum + t.debit, 0);
-  
+  // ─── Selected bank & raw opening values ───
   const selectedBankObj = banks.find(b => b.id === statementBankId);
   const currentOpeningCredit = Number(selectedBankObj?.openingCredit) || 0;
   const currentOpeningDebit = Number(selectedBankObj?.openingDebit) || 0;
   const currentNetOpening = currentOpeningCredit - currentOpeningDebit;
+
+  // ─── NEW: Filtered statement + brought-forward + totals ───
+  const {
+    displayTxns,
+    broughtForward,
+    isStartFiltered,
+    totalCredit,
+    totalDebit,
+    closingBalance
+  } = useMemo(() => {
+    const hasFilter = Boolean(startDate || endDate);
+
+    let filtered = statementTxns;
+    if (hasFilter) {
+      const start = startDate ? new Date(startDate) : null;
+      const end = endDate ? new Date(`${endDate}T23:59:59.999`) : null;
+
+      filtered = statementTxns.filter(t => {
+        const d = new Date(t.date);
+        if (start && d < start) return false;
+        if (end && d > end) return false;
+        return true;
+      });
+    }
+
+    // Balance carried forward to start of the filtered range
+    let bf = currentNetOpening;
+    if (startDate) {
+      const start = new Date(startDate);
+      const before = statementTxns.filter(t => new Date(t.date) < start);
+      bf = currentNetOpening + before.reduce((s, t) => s + t.credit - t.debit, 0);
+    }
+
+    const tc = filtered.reduce((s, t) => s + t.credit, 0);
+    const td = filtered.reduce((s, t) => s + t.debit, 0);
+    const cb = bf + tc - td;
+
+    return {
+      displayTxns: filtered,
+      broughtForward: bf,
+      isStartFiltered: Boolean(startDate),
+      totalCredit: tc,
+      totalDebit: td,
+      closingBalance: cb
+    };
+  }, [statementTxns, startDate, endDate, currentNetOpening]);
+
+  const clearDateFilters = () => {
+    setStartDate('');
+    setEndDate('');
+  };
 
   const inputStyle = {
     '& .MuiOutlinedInput-root': {
@@ -295,7 +348,7 @@ const BankManagement = () => {
 
   return (
     <Box sx={{ maxWidth: 1200, mx: 'auto', pb: 4 }}>
-      
+
       {/* Header Banner */}
       <Box sx={{
         position: 'relative', borderRadius: 3, overflow: 'hidden', mb: 4, px: 4, py: 2.5,
@@ -316,7 +369,7 @@ const BankManagement = () => {
       {success && <Alert severity="success" sx={{ mb: 3 }} onClose={() => setSuccess('')}>{success}</Alert>}
 
       <Paper elevation={0} sx={{ p: 4, borderRadius: 3, border: '1px solid #e0e0e0' }}>
-        
+
         {/* Toolbar */}
         <Box display="flex" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={2} mb={3}>
           <Box display="flex" alignItems="center" gap={2}>
@@ -328,7 +381,7 @@ const BankManagement = () => {
               <Typography variant="body2" color="text.secondary">{banks.length} account(s) registered</Typography>
             </Box>
           </Box>
-          
+
           <Box display="flex" gap={2} alignItems="center" flexWrap="wrap">
             <TextField
               size="small"
@@ -345,9 +398,9 @@ const BankManagement = () => {
                 )
               }}
             />
-            <Button 
-              variant="contained" 
-              startIcon={<Add />} 
+            <Button
+              variant="contained"
+              startIcon={<Add />}
               onClick={() => handleOpenDialog()}
               sx={{ height: 40, bgcolor: '#1976d2', '&:hover': { bgcolor: '#1565c0' } }}
             >
@@ -374,10 +427,10 @@ const BankManagement = () => {
                 {filteredBanks.length > 0 ? (
                   filteredBanks.map((bank) => {
                     // Fallback for older banks
-                    const net = bank.openingCredit !== undefined 
-                      ? (Number(bank.openingCredit) - Number(bank.openingDebit)) 
+                    const net = bank.openingCredit !== undefined
+                      ? (Number(bank.openingCredit) - Number(bank.openingDebit))
                       : Number(bank.openingBalance);
-                      
+
                     return (
                       <TableRow key={bank.id} hover>
                         <TableCell>
@@ -440,21 +493,56 @@ const BankManagement = () => {
           </Box>
         </Box>
 
-        <FormControl fullWidth sx={{ mb: 4, maxWidth: 400, ...inputStyle }}>
-          <InputLabel>Choose Bank Account</InputLabel>
-          <Select 
-            value={statementBankId} 
-            onChange={handleStatementBankChange}
-            label="Choose Bank Account"
-          >
-            <MenuItem value=""><em>-- Select a bank --</em></MenuItem>
-            {banks.map(b => (
-              <MenuItem key={b.id} value={b.id}>
-                {b.bankName} (••••{String(b.accountNumber).slice(-4)})
-              </MenuItem>
-            ))}
-          </Select>
-        </FormControl>
+        {/* Bank selector + Date range filter */}
+        <Box display="flex" gap={2} mb={2} flexWrap="wrap" alignItems="center">
+          <FormControl sx={{ flex: '1 1 300px', maxWidth: 400, ...inputStyle }}>
+            <InputLabel>Choose Bank Account</InputLabel>
+            <Select
+              value={statementBankId}
+              onChange={handleStatementBankChange}
+              label="Choose Bank Account"
+            >
+              <MenuItem value=""><em>-- Select a bank --</em></MenuItem>
+              {banks.map(b => (
+                <MenuItem key={b.id} value={b.id}>
+                  {b.bankName} (••••{String(b.accountNumber).slice(-4)})
+                </MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+
+          {/* ─── NEW: Start Date ─── */}
+          <TextField
+            type="date"
+            label="Start Date"
+            value={startDate}
+            onChange={(e) => setStartDate(e.target.value)}
+            sx={{ flex: '0 0 200px', ...inputStyle }}
+            InputLabelProps={{ shrink: true }}
+            disabled={!statementBankId}
+          />
+
+          {/* ─── NEW: End Date ─── */}
+          <TextField
+            type="date"
+            label="End Date"
+            value={endDate}
+            onChange={(e) => setEndDate(e.target.value)}
+            sx={{ flex: '0 0 200px', ...inputStyle }}
+            InputLabelProps={{ shrink: true }}
+            disabled={!statementBankId}
+          />
+
+          {(startDate || endDate) && (
+            <Chip
+              label={`Filtered: ${startDate || 'Beginning'} → ${endDate || 'Today'}`}
+              onDelete={clearDateFilters}
+              color="primary"
+              variant="outlined"
+              size="small"
+            />
+          )}
+        </Box>
 
         {statementLoading ? (
           <Box display="flex" justifyContent="center" py={5}><CircularProgress /></Box>
@@ -472,22 +560,24 @@ const BankManagement = () => {
                 </TableRow>
               </TableHead>
               <TableBody>
-                {/* Opening Balance Row */}
+                {/* Opening / Brought-forward Balance Row */}
                 <TableRow sx={{ bgcolor: '#f9fbe7' }}>
-                  <TableCell colSpan={3} align="right" sx={{ fontWeight: 'bold' }}>Opening Balance:</TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 'bold', color: currentOpeningCredit > 0 ? 'success.main' : 'text.secondary' }}>
-                    {currentOpeningCredit > 0 ? currentOpeningCredit.toFixed(2) : '-'}
+                  <TableCell colSpan={3} align="right" sx={{ fontWeight: 'bold' }}>
+                    {isStartFiltered ? `Balance Brought Forward (as of ${startDate}):` : 'Opening Balance:'}
                   </TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 'bold', color: currentOpeningDebit > 0 ? 'error.main' : 'text.secondary' }}>
-                    {currentOpeningDebit > 0 ? currentOpeningDebit.toFixed(2) : '-'}
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: !isStartFiltered && currentOpeningCredit > 0 ? 'success.main' : 'text.secondary' }}>
+                    {!isStartFiltered && currentOpeningCredit > 0 ? currentOpeningCredit.toFixed(2) : '-'}
                   </TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 'bold', color: currentNetOpening < 0 ? 'error.main' : 'text.primary' }}>
-                    {currentNetOpening.toFixed(2)}
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: !isStartFiltered && currentOpeningDebit > 0 ? 'error.main' : 'text.secondary' }}>
+                    {!isStartFiltered && currentOpeningDebit > 0 ? currentOpeningDebit.toFixed(2) : '-'}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold', color: broughtForward < 0 ? 'error.main' : 'text.primary' }}>
+                    {broughtForward.toFixed(2)}
                   </TableCell>
                 </TableRow>
 
-                {statementTxns.length > 0 ? (
-                  statementTxns.map((txn) => (
+                {displayTxns.length > 0 ? (
+                  displayTxns.map((txn) => (
                     <TableRow key={txn.id} hover>
                       <TableCell>{txn.date}</TableCell>
                       <TableCell>
@@ -495,10 +585,10 @@ const BankManagement = () => {
                         {txn.ref && <Typography variant="caption" color="text.secondary">Ref: {txn.ref}</Typography>}
                       </TableCell>
                       <TableCell>
-                        <Chip 
-                          size="small" 
-                          label={txn.type} 
-                          color={txn.credit > 0 ? "success" : "warning"} 
+                        <Chip
+                          size="small"
+                          label={txn.type}
+                          color={txn.credit > 0 ? "success" : "warning"}
                           variant="outlined"
                         />
                       </TableCell>
@@ -516,15 +606,19 @@ const BankManagement = () => {
                 ) : (
                   <TableRow>
                     <TableCell colSpan={6} align="center" sx={{ py: 4 }}>
-                      No transactions found for this bank account.
+                      {(startDate || endDate)
+                        ? 'No transactions found in the selected date range.'
+                        : 'No transactions found for this bank account.'}
                     </TableCell>
                   </TableRow>
                 )}
               </TableBody>
-              {/* ─── TOTALS FOOTER ─── */}
+              {/* ─── TOTALS FOOTER (reflects filtered range) ─── */}
               <TableBody>
                 <TableRow sx={{ bgcolor: '#e3f2fd' }}>
-                  <TableCell colSpan={3} align="right" sx={{ fontWeight: 'bold', fontSize: '1rem' }}>Overall Totals:</TableCell>
+                  <TableCell colSpan={3} align="right" sx={{ fontWeight: 'bold', fontSize: '1rem' }}>
+                    {(startDate || endDate) ? 'Totals for Selected Period:' : 'Overall Totals:'}
+                  </TableCell>
                   <TableCell align="right" sx={{ fontWeight: 'bold', color: 'success.main', fontSize: '1.1rem' }}>
                     ₹{totalCredit.toFixed(2)}
                   </TableCell>
@@ -532,7 +626,7 @@ const BankManagement = () => {
                     ₹{totalDebit.toFixed(2)}
                   </TableCell>
                   <TableCell align="right" sx={{ fontWeight: 'bold', color: 'primary.main', fontSize: '1.1rem', bgcolor: '#bbdefb' }}>
-                    ₹{(currentNetOpening + totalCredit - totalDebit).toFixed(2)}
+                    ₹{closingBalance.toFixed(2)}
                   </TableCell>
                 </TableRow>
               </TableBody>
@@ -571,7 +665,7 @@ const BankManagement = () => {
                 sx={inputStyle}
               />
             </Grid>
-            
+
             {/* Split Opening Balance */}
             <Grid size={{ xs: 6 }}>
               <TextField

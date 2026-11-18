@@ -8,10 +8,10 @@ import {
   MenuItem, Select, InputLabel, FormControl, InputAdornment, Chip,
   TablePagination, Tooltip, Avatar
 } from '@mui/material';
-import { 
-  Edit, Delete, Search, Download, RestoreFromTrash, 
-  Person, Phone, Email, LocationOn, Business, Receipt, 
-  Notes, Add, FilterList, People, PersonAdd, Clear 
+import {
+  Edit, Delete, Search, Download, RestoreFromTrash,
+  Person, Phone, Email, LocationOn, Business, Receipt,
+  Notes, Add, FilterList, People, PersonAdd, Clear
 } from '@mui/icons-material';
 
 const CUSTOMER_TYPES = ['Individual', 'Corporate', 'Travel Agency', 'Walk-in'];
@@ -35,6 +35,8 @@ const UserManagement = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState('all');
   const [filterStatus, setFilterStatus] = useState('active');
+  const [startDate, setStartDate] = useState('');       // NEW
+  const [endDate, setEndDate] = useState('');           // NEW
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(20);
 
@@ -158,18 +160,47 @@ const UserManagement = () => {
     }
   };
 
+  // ─── NEW: Safely convert Firestore Timestamp / {seconds} / ISO string → Date ───
+  const getCreatedDate = (c) => {
+    const ts = c.createdAt;
+    if (!ts) return null;
+    if (typeof ts.toDate === 'function') return ts.toDate();            // Firestore Timestamp
+    if (typeof ts.seconds === 'number') return new Date(ts.seconds * 1000); // plain object
+    if (ts instanceof Date) return ts;
+    const d = new Date(ts);                                              // ISO string
+    return isNaN(d.getTime()) ? null : d;
+  };
+
   const filteredCustomers = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
+
+    // Precompute date boundaries once
+    const start = startDate ? new Date(startDate) : null;                    // 00:00:00 local
+    const end   = endDate   ? new Date(`${endDate}T23:59:59.999`) : null;    // inclusive end of day
+
     return customers
       .filter(c => {
         if (filterStatus === 'active' && c.isActive === false) return false;
         if (filterStatus === 'inactive' && c.isActive !== false) return false;
         if (filterType !== 'all' && c.customerType !== filterType) return false;
+
+        // ─── NEW: Date-range filter on createdAt ───
+        if (start || end) {
+          const created = getCreatedDate(c);
+          if (!created) return false;               // no createdAt → exclude when filtering
+          if (start && created < start) return false;
+          if (end   && created > end)   return false;
+        }
+
         if (!term) return true;
-        return ['customerId', 'name', 'phone', 'email'].some(k => (c[k] || '').toLowerCase().includes(term));
+        return ['customerId', 'name', 'phone', 'email']
+          .some(k => (c[k] || '').toLowerCase().includes(term));
       })
-      .sort((a, b) => (parseInt((a.customerId || '').replace(/\D/g, '')) || 0) - (parseInt((b.customerId || '').replace(/\D/g, '')) || 0));
-  }, [customers, searchTerm, filterType, filterStatus]);
+      .sort((a, b) =>
+        (parseInt((a.customerId || '').replace(/\D/g, '')) || 0) -
+        (parseInt((b.customerId || '').replace(/\D/g, '')) || 0)
+      );
+  }, [customers, searchTerm, filterType, filterStatus, startDate, endDate]);
 
   const paginatedCustomers = useMemo(
     () => filteredCustomers.slice(page * rowsPerPage, page * rowsPerPage + rowsPerPage),
@@ -203,7 +234,7 @@ const UserManagement = () => {
 
   return (
     <Box sx={{ maxWidth: 1400, margin: '0 auto', pb: 4 }}>
-      
+
       {/* ─── HERO BANNER ─── */}
       <Box sx={{
         position: 'relative', borderRadius: 3, overflow: 'hidden', mb: 4, px: 4, py: 2.5,
@@ -323,18 +354,18 @@ const UserManagement = () => {
           </Grid>
 
           <Box sx={{ mt: 4, display: 'flex', justifyContent: 'flex-end', gap: 2 }}>
-            <Button 
-              variant="outlined" 
-              onClick={editingCustomer ? handleCancelEdit : () => setFormData(INITIAL_FORM)} 
+            <Button
+              variant="outlined"
+              onClick={editingCustomer ? handleCancelEdit : () => setFormData(INITIAL_FORM)}
               disabled={loading}
               startIcon={<Clear />}
               sx={{ textTransform: 'none', color: 'text.secondary', borderColor: '#e0e0e0', px: 3 }}
             >
               {editingCustomer ? 'Cancel Edit' : 'Clear'}
             </Button>
-            <Button 
-              type="submit" 
-              variant="contained" 
+            <Button
+              type="submit"
+              variant="contained"
               disabled={loading}
               startIcon={loading ? <CircularProgress size={20} color="inherit" /> : <Add />}
               sx={{ textTransform: 'none', bgcolor: '#1976d2', '&:hover': { bgcolor: '#1565c0' }, px: 4 }}
@@ -358,15 +389,49 @@ const UserManagement = () => {
             </Box>
           </Box>
 
-          <Box display="flex" gap={2} flexWrap="wrap">
-            <TextField 
+          <Box display="flex" gap={2} flexWrap="wrap" alignItems="center">
+            <TextField
               size="small"
-              placeholder="Search customers..." 
+              placeholder="Search customers..."
               value={searchTerm}
               onChange={e => { setSearchTerm(e.target.value); setPage(0); }}
               InputProps={{ startAdornment: <InputAdornment position="start"><Search /></InputAdornment> }}
               sx={{ ...inputStyle, width: 250 }}
             />
+
+            {/* ─── NEW: Start Date ─── */}
+            <TextField
+              type="date"
+              size="small"
+              label="Start Date"
+              value={startDate}
+              onChange={e => { setStartDate(e.target.value); setPage(0); }}
+              InputLabelProps={{ shrink: true }}
+              sx={{ ...inputStyle, width: 170 }}
+            />
+
+            {/* ─── NEW: End Date ─── */}
+            <TextField
+              type="date"
+              size="small"
+              label="End Date"
+              value={endDate}
+              onChange={e => { setEndDate(e.target.value); setPage(0); }}
+              InputLabelProps={{ shrink: true }}
+              sx={{ ...inputStyle, width: 170 }}
+            />
+
+            {/* Clear-date chip, shown only when a filter is active */}
+            {(startDate || endDate) && (
+              <Chip
+                size="small"
+                color="primary"
+                variant="outlined"
+                label={`${startDate || 'Beginning'} → ${endDate || 'Today'}`}
+                onDelete={() => { setStartDate(''); setEndDate(''); setPage(0); }}
+              />
+            )}
+
             <Button variant="outlined" startIcon={<FilterList />} sx={{ textTransform: 'none', color: 'text.secondary', borderColor: '#e0e0e0' }}>Filter</Button>
             <Button variant="contained" startIcon={<Download />} onClick={handleExportCSV} sx={{ textTransform: 'none', bgcolor: '#2e7d32', '&:hover': { bgcolor: '#1b5e20' } }}>Export</Button>
           </Box>
@@ -422,7 +487,11 @@ const UserManagement = () => {
                   ) : (
                     <TableRow>
                       <TableCell colSpan={8} align="center" sx={{ py: 4 }}>
-                        <Typography color="textSecondary">No customers match your search</Typography>
+                        <Typography color="textSecondary">
+                          {(startDate || endDate)
+                            ? 'No customers were created in the selected date range'
+                            : 'No customers match your search'}
+                        </Typography>
                       </TableCell>
                     </TableRow>
                   )}
