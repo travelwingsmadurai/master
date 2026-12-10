@@ -79,7 +79,7 @@ function numberToWords(num) {
     const crore = Math.floor(rupees / 10000000); rupees %= 10000000;
     const lakh = Math.floor(rupees / 100000); rupees %= 100000;
     const thousand = Math.floor(rupees / 1000); rupees %= 1000;
-    const hundred = Math.floor(rupees / 100);
+    const hundred = Math.floor(rupees / 100); 
     const remainder = rupees % 100;
 
     if (crore > 0) words += toHundreds(crore) + ' Crore ';
@@ -99,9 +99,14 @@ const PrintableInvoice = React.forwardRef(({ invoice }, ref) => {
   if (!invoice) return null;
   const items = getDisplayItems(invoice);
 
-  const total = parseFloat(invoice.totalAmount) || 0;
+  const total = parseFloat(invoice.totalAmount) || 0;       // net (after discount)
+  const discount = parseFloat(invoice.discountAmount) || 0;
+  const subtotal = invoice.subtotal != null
+    ? parseFloat(invoice.subtotal)
+    : (total + discount);
   const advance = parseFloat(invoice.advanceAmount) || 0;
-  const balance = total - advance;
+  const refund = parseFloat(invoice.refundAmount) || 0;
+  const balance = total - advance - refund;
 
   return (
     <div
@@ -178,20 +183,46 @@ const PrintableInvoice = React.forwardRef(({ invoice }, ref) => {
           ))}
         </tbody>
         <tfoot>
+          {discount > 0 && (
+            <tr>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>Subtotal:</td>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>
+                ₹{fmtINR(subtotal)}
+              </td>
+            </tr>
+          )}
+          {discount > 0 && (
+            <tr>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd', color: '#2e7d32' }}>Discount:</td>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd', color: '#2e7d32' }}>
+                - ₹{fmtINR(discount)}
+              </td>
+            </tr>
+          )}
           <tr>
             <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd' }}>Total:</td>
             <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd' }}>
               ₹{fmtINR(total)}
             </td>
           </tr>
+          {advance > 0 && (
+            <tr>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>Advance Amount Received:</td>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>
+                ₹{fmtINR(advance)}
+              </td>
+            </tr>
+          )}
+          {refund > 0 && (
+            <tr>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>Refund Received from Customer:</td>
+              <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>
+                ₹{fmtINR(refund)}
+              </td>
+            </tr>
+          )}
           <tr>
-            <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>Advance Amount Received:</td>
-            <td style={{ padding: '10px', textAlign: 'right', border: '1px solid #ddd' }}>
-              ₹{fmtINR(advance)}
-            </td>
-          </tr>
-          <tr>
-            <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd', color: '#b71c1c' }}>Balance Due:</td>
+            <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd', color: '#b71c1c' }}>Bill Amount:</td>
             <td style={{ padding: '10px', textAlign: 'right', fontWeight: 'bold', border: '1px solid #ddd', color: '#b71c1c' }}>
               ₹{fmtINR(balance)}
             </td>
@@ -243,7 +274,7 @@ const Invoice = () => {
   const [staffMembers, setStaffMembers] = useState([]);
   const [selectedStaff, setSelectedStaff] = useState(null);
   const [suppliers, setSuppliers] = useState([]);
-  const [banks, setBanks] = useState([]);                   // NEW
+  const [banks, setBanks] = useState([]);
 
   const [formData, setFormData] = useState({
     customerId: '',
@@ -251,9 +282,11 @@ const Invoice = () => {
     supplierId: '',
     date: format(new Date(), 'yyyy-MM-dd'),
     advanceAmount: '',
-    advanceReceivedMode: 'Cash',       // NEW: 'Cash' | 'Bank'
-    advanceBankId: '',                 // NEW
-    advanceBankName: '',               // NEW (snapshot)
+    advanceReceivedMode: 'Cash',
+    advanceBankId: '',
+    advanceBankName: '',
+    refundAmount: '',
+    discountAmount: '',
     airlineName: '',
     passengers: [],
     additionalItems: [],
@@ -304,8 +337,23 @@ const Invoice = () => {
   const staffCollectionRef = collection(db, 'staff');
   const suppliersCollectionRef = collection(db, 'suppliers');
   const invoicesCollectionRef = collection(db, 'invoices');
-  const receiptsCollectionRef = collection(db, 'receipts');   // NEW
-  const banksCollectionRef = collection(db, 'banks');         // NEW
+  const receiptsCollectionRef = collection(db, 'receipts');
+  const banksCollectionRef = collection(db, 'banks');
+
+  // ── NEW: scroll to top so the user sees the error / the field to fix ──
+  const scrollToTop = () => {
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      window.scrollTo(0, 0);
+    }
+  };
+
+  // Central helper: sets error message AND auto-scrolls to the top
+  const failValidation = (message) => {
+    setError(message);
+    scrollToTop();
+  };
 
   // Load images for PDF safely
   useEffect(() => {
@@ -354,11 +402,20 @@ const Invoice = () => {
     const itemsSellingTotal = items.reduce((s, i) => s + (parseFloat(i.sellingAmount) || 0), 0);
     const itemsProviderTotal = items.reduce((s, i) => s + (parseFloat(i.providerCost) || 0), 0);
     const additionalTotal = formData.additionalItems.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    const invoiceTotal = itemsSellingTotal + additionalTotal;
+
+    const subtotal = itemsSellingTotal + additionalTotal;
+    const discount = Math.max(0, parseFloat(formData.discountAmount) || 0);
+    const netTotal = Math.max(0, subtotal - discount);
+
     const advance = Math.max(0, parseFloat(formData.advanceAmount) || 0);
-    const balance = invoiceTotal - advance;
-    return { itemsSellingTotal, itemsProviderTotal, additionalTotal, invoiceTotal, advance, balance };
-  }, [items, formData.additionalItems, formData.advanceAmount]);
+    const refund = Math.max(0, parseFloat(formData.refundAmount) || 0);
+    const balance = netTotal - advance - refund;
+
+    return {
+      itemsSellingTotal, itemsProviderTotal, additionalTotal,
+      subtotal, discount, netTotal, advance, refund, balance
+    };
+  }, [items, formData.additionalItems, formData.advanceAmount, formData.refundAmount, formData.discountAmount]);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -369,13 +426,13 @@ const Invoice = () => {
           getDocs(staffCollectionRef),
           getDocs(suppliersCollectionRef),
           getDocs(query(invoicesCollectionRef, orderBy('invoiceNumber', 'desc'))),
-          getDocs(banksCollectionRef)                // NEW
+          getDocs(banksCollectionRef)
         ]);
         setCustomers(cust.docs.map(d => ({ ...d.data(), id: d.id })));
         setStaffMembers(staff.docs.map(d => ({ ...d.data(), id: d.id })));
         setSuppliers(supp.docs.map(d => ({ ...d.data(), id: d.id })));
         setInvoices(inv.docs.map(d => ({ ...d.data(), id: d.id })));
-        setBanks(bankSnap.docs.map(d => ({ id: d.id, ...d.data() })));   // NEW
+        setBanks(bankSnap.docs.map(d => ({ id: d.id, ...d.data() })));
         setNextInvoiceNumber(await generateInvoiceNumber());
       } catch (err) {
         setError('Failed to load data. Please try again.');
@@ -422,15 +479,14 @@ const Invoice = () => {
   const handleHeaderChange = (e) => {
     const { name, value } = e.target;
 
-    // Allow typing decimal points smoothly without auto-formatting to zero immediately
-    if (name === 'advanceAmount') {
+    // Allow typing decimal points smoothly for money fields
+    if (name === 'advanceAmount' || name === 'refundAmount' || name === 'discountAmount') {
       if (value === '' || /^\d*\.?\d*$/.test(value)) {
-        setFormData(prev => ({ ...prev, advanceAmount: value }));
+        setFormData(prev => ({ ...prev, [name]: value }));
       }
       return;
     }
 
-    // When switching back to Cash, clear bank selection
     if (name === 'advanceReceivedMode') {
       setFormData(prev => ({
         ...prev,
@@ -647,9 +703,11 @@ const Invoice = () => {
       customerId: '', staffId: '', supplierId: '',
       date: format(new Date(), 'yyyy-MM-dd'),
       advanceAmount: '',
-      advanceReceivedMode: 'Cash',      // NEW
-      advanceBankId: '',                // NEW
-      advanceBankName: '',              // NEW
+      advanceReceivedMode: 'Cash',
+      advanceBankId: '',
+      advanceBankName: '',
+      refundAmount: '',
+      discountAmount: '',
       airlineName: '',
       passengers: [], additionalItems: [],
       docData: '', docName: '', docUrl: '', docPublicId: '', docResourceType: ''
@@ -674,8 +732,15 @@ const Invoice = () => {
     if (loading) return;
     setError(null);
 
+    // ─── Required: Customer ───
     if (!formData.customerId) {
-      setError('Please select a customer');
+      failValidation('Please select a customer.');
+      return;
+    }
+
+    // ─── Required: Supplier ───
+    if (!formData.supplierId) {
+      failValidation('Please select a supplier (mandatory). Use the "+ Add" button to create one if needed.');
       return;
     }
 
@@ -690,33 +755,46 @@ const Invoice = () => {
       .filter(it => it.sellingAmount > 0 || it.providerCost > 0 || it.ticketNumber || it.description);
 
     if (cleanItems.length === 0) {
-      setError('Add at least one service item with a selling amount');
+      failValidation('Add at least one service item with a selling amount.');
       return;
     }
 
     const itemsSellingTotal = cleanItems.reduce((s, i) => s + i.sellingAmount, 0);
     const itemsProviderTotal = cleanItems.reduce((s, i) => s + i.providerCost, 0);
     const additionalTotal = formData.additionalItems.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    const invoiceTotal = itemsSellingTotal + additionalTotal;
+    const subtotal = itemsSellingTotal + additionalTotal;
 
+    const discount = Math.max(0, parseFloat(formData.discountAmount) || 0);
+    if (discount > subtotal) {
+      failValidation('Discount cannot exceed the invoice subtotal.');
+      return;
+    }
+
+    const netTotal = subtotal - discount;
     const advance = Math.max(0, parseFloat(formData.advanceAmount) || 0);
-    if (advance > invoiceTotal) {
-      setError('Advance amount cannot exceed the invoice total.');
+    const refund = Math.max(0, parseFloat(formData.refundAmount) || 0);
+
+    if (advance > netTotal) {
+      failValidation('Advance amount cannot exceed the invoice total.');
       return;
     }
-
-    // NEW: enforce bank selection when mode = Bank and advance > 0
+    if (advance + refund > netTotal) {
+      failValidation('Advance + Refund cannot exceed the invoice total.');
+      return;
+    }
     if (formData.advanceReceivedMode === 'Bank' && advance > 0 && !formData.advanceBankId) {
-      setError('Please select a bank account for the advance received.');
+      failValidation('Please select a bank account for the advance received.');
       return;
     }
 
-    const balance = invoiceTotal - advance;
+    const balance = netTotal - advance - refund;
 
     setLoading(true);
     try {
       const nowISO = new Date().toISOString();
       const invoiceNumber = editing ? currentInvoice.invoiceNumber : nextInvoiceNumber;
+
+      const supplierObj = suppliers.find(s => s.id === formData.supplierId);
 
       const invoiceData = {
         customerId: formData.customerId,
@@ -725,16 +803,21 @@ const Invoice = () => {
         staffId: formData.staffId || '',
         staffName: selectedStaff?.name || '',
         supplierId: formData.supplierId || '',
-        airlineName: formData.airlineName || '',
+        supplierName: supplierObj?.name || formData.airlineName || '',
+        airlineName: formData.airlineName || supplierObj?.name || '',
         date: formData.date,
         invoiceNumber,
+        // ─── Money breakdown ───
+        subtotal: Number(subtotal.toFixed(2)),
+        discountAmount: Number(discount.toFixed(2)),
+        totalAmount: Number(netTotal.toFixed(2)),
         advanceAmount: Number(advance.toFixed(2)),
+        refundAmount: Number(refund.toFixed(2)),
         balanceAmount: Number(balance.toFixed(2)),
-        // ─── NEW fields ───
         advanceReceivedMode: formData.advanceReceivedMode || 'Cash',
         advanceBankId: formData.advanceReceivedMode === 'Bank' ? formData.advanceBankId : '',
         advanceBankName: formData.advanceReceivedMode === 'Bank' ? formData.advanceBankName : '',
-        // ──────────────────
+        // ───────────────────────
         additionalItems: formData.additionalItems,
         passengers: formData.passengers,
         items: cleanItems,
@@ -743,7 +826,6 @@ const Invoice = () => {
         ticketPrice: Number(itemsSellingTotal.toFixed(2)),
         airlinePayable: Number(itemsProviderTotal.toFixed(2)),
         ticketCount: cleanItems.length,
-        totalAmount: Number(invoiceTotal.toFixed(2)),
         status: editing ? (currentInvoice.status || 'active') : 'active',
         createdAt: editing ? (currentInvoice.createdAt || nowISO) : nowISO,
         updatedAt: nowISO,
@@ -754,7 +836,7 @@ const Invoice = () => {
         docResourceType: formData.docResourceType || ''
       };
 
-      // 1️⃣ Save invoice first (need the ID)
+      // 1️⃣ Save invoice first
       let invoiceId;
       if (editing && currentInvoice) {
         invoiceId = currentInvoice.id;
@@ -790,7 +872,6 @@ const Invoice = () => {
           createdAt: oldLinkedReceiptId ? undefined : nowISO,
           updatedAt: nowISO
         };
-        // Remove undefined createdAt (don't overwrite original on update)
         if (!receiptData.createdAt) delete receiptData.createdAt;
 
         if (oldLinkedReceiptId) {
@@ -801,7 +882,6 @@ const Invoice = () => {
           newLinkedReceiptId = rref.id;
         }
       } else if (oldLinkedReceiptId) {
-        // Mode changed away from Bank / advance removed → delete old receipt
         try {
           await deleteDoc(doc(db, 'receipts', oldLinkedReceiptId));
         } catch (e) {
@@ -810,13 +890,52 @@ const Invoice = () => {
         newLinkedReceiptId = '';
       }
 
-      // 3️⃣ Persist linkedReceiptId if it changed
       if (newLinkedReceiptId !== oldLinkedReceiptId) {
         await updateDoc(doc(db, 'invoices', invoiceId), { linkedReceiptId: newLinkedReceiptId });
       }
 
+      // 3️⃣ Sync refund receipt (Refund received from customer)
+      const oldRefundReceiptId = editing ? (currentInvoice?.refundReceiptId || '') : '';
+      let newRefundReceiptId = '';
+
+      if (refund > 0) {
+        const refundReceiptData = {
+          amount: Number(refund.toFixed(2)),
+          date: formData.date,
+          customerId: formData.customerId,
+          customerName: selectedCustomer?.name || 'Customer',
+          receiptNo: `REF-${invoiceNumber}`,
+          notes: `Refund received from customer against Invoice ${invoiceNumber}`,
+          linkedInvoiceId: invoiceId,
+          linkedInvoiceNumber: invoiceNumber,
+          source: 'invoice_refund',
+          mode: 'Cash',
+          updatedAt: nowISO
+        };
+
+        if (oldRefundReceiptId) {
+          await updateDoc(doc(db, 'receipts', oldRefundReceiptId), refundReceiptData);
+          newRefundReceiptId = oldRefundReceiptId;
+        } else {
+          refundReceiptData.createdAt = nowISO;
+          const rref = await addDoc(receiptsCollectionRef, refundReceiptData);
+          newRefundReceiptId = rref.id;
+        }
+      } else if (oldRefundReceiptId) {
+        try {
+          await deleteDoc(doc(db, 'receipts', oldRefundReceiptId));
+        } catch (e) {
+          console.warn('Failed to delete linked refund receipt:', e);
+        }
+        newRefundReceiptId = '';
+      }
+
+      if (newRefundReceiptId !== oldRefundReceiptId) {
+        await updateDoc(doc(db, 'invoices', invoiceId), { refundReceiptId: newRefundReceiptId });
+      }
+
       setError({
-        message: `Invoice ${editing ? 'updated' : 'added'} successfully${newLinkedReceiptId ? ' — bank entry synced' : ''}!`,
+        message: `Invoice ${editing ? 'updated' : 'added'} successfully${newLinkedReceiptId || newRefundReceiptId ? ' — adjustments synced' : ''}!`,
         severity: 'success'
       });
 
@@ -841,9 +960,11 @@ const Invoice = () => {
       supplierId: inv.supplierId || '',
       date: inv.date || format(new Date(), 'yyyy-MM-dd'),
       advanceAmount: inv.advanceAmount != null ? String(inv.advanceAmount) : '',
-      advanceReceivedMode: inv.advanceReceivedMode || 'Cash',   // NEW
-      advanceBankId: inv.advanceBankId || '',                   // NEW
-      advanceBankName: inv.advanceBankName || '',               // NEW
+      advanceReceivedMode: inv.advanceReceivedMode || 'Cash',
+      advanceBankId: inv.advanceBankId || '',
+      advanceBankName: inv.advanceBankName || '',
+      refundAmount: inv.refundAmount != null ? String(inv.refundAmount) : '',
+      discountAmount: inv.discountAmount != null ? String(inv.discountAmount) : '',
       airlineName: inv.airlineName || '',
       passengers: Array.isArray(inv.passengers) ? inv.passengers : [],
       additionalItems: Array.isArray(inv.additionalItems) ? inv.additionalItems : [],
@@ -883,12 +1004,18 @@ const Invoice = () => {
   };
   const confirmDelete = async () => {
     try {
-      // NEW: also remove linked bank receipt
       if (currentInvoice?.linkedReceiptId) {
         try {
           await deleteDoc(doc(db, 'receipts', currentInvoice.linkedReceiptId));
         } catch (e) {
           console.warn('Failed to delete linked receipt:', e);
+        }
+      }
+      if (currentInvoice?.refundReceiptId) {
+        try {
+          await deleteDoc(doc(db, 'receipts', currentInvoice.refundReceiptId));
+        } catch (e) {
+          console.warn('Failed to delete linked refund receipt:', e);
         }
       }
       await deleteDoc(doc(db, 'invoices', currentInvoice.id));
@@ -917,10 +1044,13 @@ const Invoice = () => {
 
     const itemsSellingTotal = cleanItems.reduce((s, i) => s + i.sellingAmount, 0);
     const additionalTotal = formData.additionalItems.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    const invoiceTotal = itemsSellingTotal + additionalTotal;
+    const subtotal = itemsSellingTotal + additionalTotal;
 
+    const discount = Math.max(0, parseFloat(formData.discountAmount) || 0);
+    const netTotal = Math.max(0, subtotal - discount);
     const advance = Math.max(0, parseFloat(formData.advanceAmount) || 0);
-    const balance = invoiceTotal - advance;
+    const refund = Math.max(0, parseFloat(formData.refundAmount) || 0);
+    const balance = netTotal - advance - refund;
 
     return {
       id: editing ? currentInvoice?.id : 'preview',
@@ -933,10 +1063,14 @@ const Invoice = () => {
       supplierId: formData.supplierId || '',
       airlineName: formData.airlineName || '',
       date: formData.date,
+      subtotal,
+      discountAmount: discount,
+      totalAmount: netTotal,
       advanceAmount: advance,
+      refundAmount: refund,
       balanceAmount: balance,
-      advanceReceivedMode: formData.advanceReceivedMode || 'Cash',   // NEW
-      advanceBankName: formData.advanceBankName || '',               // NEW
+      advanceReceivedMode: formData.advanceReceivedMode || 'Cash',
+      advanceBankName: formData.advanceBankName || '',
       additionalItems: formData.additionalItems,
       passengers: formData.passengers,
       items: cleanItems,
@@ -944,8 +1078,7 @@ const Invoice = () => {
       ticketNumber: cleanItems.length === 1 ? cleanItems[0].ticketNumber : '',
       ticketPrice: itemsSellingTotal,
       airlinePayable: 0,
-      ticketCount: cleanItems.length,
-      totalAmount: invoiceTotal
+      ticketCount: cleanItems.length
     };
   };
 
@@ -1004,12 +1137,24 @@ const Invoice = () => {
       });
 
       const total = parseFloat(inv.totalAmount || 0);
+      const discount = parseFloat(inv.discountAmount || 0);
+      const subtotal = inv.subtotal != null ? parseFloat(inv.subtotal) : (total + discount);
       const advance = parseFloat(inv.advanceAmount || 0);
-      const balance = total - advance;
+      const refund = parseFloat(inv.refundAmount || 0);
+      const balance = total - advance - refund;
 
+      if (discount > 0) {
+        tableData.push(['Subtotal', subtotal.toFixed(2)]);
+        tableData.push(['Discount', (-discount).toFixed(2)]);
+      }
       tableData.push(['Total', total.toFixed(2)]);
-      tableData.push(['Advance Amount Received', advance.toFixed(2)]);
-      tableData.push(['Balance Due', balance.toFixed(2)]);
+      if (advance > 0) {
+        tableData.push(['Advance Amount Received', advance.toFixed(2)]);
+      }
+      if (refund > 0) {
+        tableData.push(['Refund Received from Customer', refund.toFixed(2)]);
+      }
+      tableData.push(['Bill Amount', balance.toFixed(2)]);
 
       const startY = currentY + 10;
       pdf.autoTable({
@@ -1022,11 +1167,14 @@ const Invoice = () => {
         didParseCell: (data) => {
           const cellText = String(data.cell.raw || '');
           if (data.section === 'body') {
-            if (cellText === 'Total' || cellText === 'Balance Due') {
+            if (['Total', 'Bill Amount', 'Subtotal', 'Discount'].includes(cellText)) {
               data.cell.styles.fontStyle = 'bold';
             }
-            if (cellText === 'Balance Due') {
+            if (cellText === 'Bill Amount') {
               data.cell.styles.textColor = [183, 28, 28];
+            }
+            if (cellText === 'Discount') {
+              data.cell.styles.textColor = [46, 125, 50];
             }
           }
         }
@@ -1084,9 +1232,10 @@ const Invoice = () => {
   };
 
   const handlePreviewExport = () => {
-    if (!formData.customerId) { setError('Please select a customer first'); return; }
+    if (!formData.customerId) { failValidation('Please select a customer first.'); return; }
+    if (!formData.supplierId) { failValidation('Please select a supplier before exporting.'); return; }
     const preview = buildPreviewInvoice();
-    if (preview.items.length === 0) { setError('Add at least one service item'); return; }
+    if (preview.items.length === 0) { failValidation('Add at least one service item.'); return; }
     handleExportPDF(preview);
   };
 
@@ -1150,9 +1299,10 @@ const Invoice = () => {
   }, [printInvoice, isPrinting, handlePrint]);
 
   const handlePreviewPrint = () => {
-    if (!formData.customerId) { setError('Please select a customer first'); return; }
+    if (!formData.customerId) { failValidation('Please select a customer first.'); return; }
+    if (!formData.supplierId) { failValidation('Please select a supplier before printing.'); return; }
     const preview = buildPreviewInvoice();
-    if (preview.items.length === 0) { setError('Add at least one service item'); return; }
+    if (preview.items.length === 0) { failValidation('Add at least one service item.'); return; }
     triggerPrint(preview);
   };
 
@@ -1313,15 +1463,23 @@ const Invoice = () => {
               </FormControl>
             </Grid>
 
+            {/* ─── NEW: Supplier is now MANDATORY ─── */}
             <Grid size={{ xs: 12, md: 6, lg: 4 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                <Business fontSize="small" color="warning" /> Supplier (Optional)
+                <Business fontSize="small" color="warning" /> Supplier *
               </Typography>
               <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <FormControl fullWidth sx={inputStyle}>
-                    <Select name="supplierId" value={formData.supplierId} onChange={handleSupplierChange} displayEmpty>
-                      <MenuItem value=""><em>None (free-text)</em></MenuItem>
+                  <FormControl fullWidth required sx={inputStyle} error={!formData.supplierId}>
+                    <Select
+                      name="supplierId"
+                      value={formData.supplierId}
+                      onChange={handleSupplierChange}
+                      displayEmpty
+                    >
+                      <MenuItem value="" disabled>
+                        <em>-- Select a supplier --</em>
+                      </MenuItem>
                       {activeSuppliers.map(s => (
                         <MenuItem key={s.id} value={s.id}>
                           {s.name}{s.supplierType ? ` — ${s.supplierType}` : ''}{s.isActive === false ? ' [Inactive]' : ''}
@@ -1336,81 +1494,12 @@ const Invoice = () => {
               </Box>
             </Grid>
 
-            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
+            <Grid size={{ xs: 12, md: 6, lg: 4 }}>
               <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
                 <CalendarToday fontSize="small" color="success" /> Date *
               </Typography>
               <TextField name="date" type="date" value={formData.date} onChange={handleHeaderChange} fullWidth sx={inputStyle} required InputLabelProps={{ shrink: true }} />
             </Grid>
-
-            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
-              <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                <Flight fontSize="small" color="secondary" /> Airline/Provider Name
-              </Typography>
-              <TextField name="airlineName" value={formData.airlineName} onChange={handleHeaderChange} fullWidth placeholder="Enter airline or provider name" sx={inputStyle} />
-            </Grid>
-
-            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
-              <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                <AttachMoney fontSize="small" color="warning" /> Advance Amount (₹)
-              </Typography>
-              <TextField
-                name="advanceAmount"
-                type="number"
-                value={formData.advanceAmount}
-                onChange={handleHeaderChange}
-                fullWidth
-                placeholder="0.00"
-                sx={inputStyle}
-                inputProps={{ min: 0, step: 0.01 }}
-                helperText="Optional – must be a positive number."
-              />
-            </Grid>
-
-            {/* ─── NEW: Advance Received Mode ─── */}
-            <Grid size={{ xs: 12, md: 6, lg: 3 }}>
-              <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                <Payments fontSize="small" color="info" /> Advance Received Via
-              </Typography>
-              <FormControl fullWidth sx={inputStyle}>
-                <Select
-                  name="advanceReceivedMode"
-                  value={formData.advanceReceivedMode}
-                  onChange={handleHeaderChange}
-                  displayEmpty
-                >
-                  <MenuItem value="Cash">Cash</MenuItem>
-                  <MenuItem value="Bank">Bank Transfer</MenuItem>
-                </Select>
-              </FormControl>
-            </Grid>
-
-            {/* ─── NEW: Bank dropdown (shown only when mode = Bank) ─── */}
-            {formData.advanceReceivedMode === 'Bank' && (
-              <Grid size={{ xs: 12, md: 6, lg: 4 }}>
-                <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                  <AccountBalance fontSize="small" color="primary" /> Bank Account *
-                </Typography>
-                <FormControl fullWidth sx={inputStyle} required={advanceNeedsBank(totals, formData)}>
-                  <Select
-                    name="advanceBankId"
-                    value={formData.advanceBankId}
-                    onChange={handleBankSelect}
-                    displayEmpty
-                  >
-                    <MenuItem value=""><em>-- Select a bank --</em></MenuItem>
-                    {bankOptionsForSelect.map(b => (
-                      <MenuItem key={b.id} value={b.id}>
-                        {b.bankName}{b.accountNumber ? ` (••••${String(b.accountNumber).slice(-4)})` : ''}
-                      </MenuItem>
-                    ))}
-                  </Select>
-                </FormControl>
-                <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: 'block' }}>
-                  This amount will appear as <strong>Credit</strong> in Bank Reconciliation for the selected account.
-                </Typography>
-              </Grid>
-            )}
           </Grid>
 
           {selectedCustomer && (
@@ -1519,22 +1608,148 @@ const Invoice = () => {
             )}
           </Box>
 
+          {/* ═══════════ PAYMENT & ADJUSTMENTS ═══════════ */}
+          <Box sx={{ mt: 4 }}>
+            <Typography variant="h6" fontWeight="bold" gutterBottom>Payment &amp; Adjustments</Typography>
+            <Paper elevation={0} sx={{ p: 3, borderRadius: 2, border: '1px solid #e0e0e0', borderLeft: '4px solid #1976d2' }}>
+              <Grid container spacing={3}>
+                {/* Advance */}
+                <Grid size={{ xs: 12, md: 6, lg: 3 }}>
+                  <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <AttachMoney fontSize="small" color="warning" /> Advance Amount (₹)
+                  </Typography>
+                  <TextField
+                    name="advanceAmount"
+                    type="number"
+                    value={formData.advanceAmount}
+                    onChange={handleHeaderChange}
+                    fullWidth
+                    placeholder="0.00"
+                    sx={inputStyle}
+                    inputProps={{ min: 0, step: 0.01 }}
+                  />
+                </Grid>
+
+                {/* Advance mode */}
+                <Grid size={{ xs: 12, md: 6, lg: 3 }}>
+                  <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <Payments fontSize="small" color="info" /> Advance Received Via
+                  </Typography>
+                  <FormControl fullWidth sx={inputStyle}>
+                    <Select
+                      name="advanceReceivedMode"
+                      value={formData.advanceReceivedMode}
+                      onChange={handleHeaderChange}
+                      displayEmpty
+                    >
+                      <MenuItem value="Cash">Cash</MenuItem>
+                      <MenuItem value="Bank">Bank Transfer</MenuItem>
+                    </Select>
+                  </FormControl>
+                </Grid>
+
+                {/* Bank selector — only when mode = Bank */}
+                {formData.advanceReceivedMode === 'Bank' && (
+                  <Grid size={{ xs: 12, md: 6, lg: 3 }}>
+                    <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                      <AccountBalance fontSize="small" color="primary" /> Bank Account *
+                    </Typography>
+                    <FormControl fullWidth sx={inputStyle} required={advanceNeedsBank(totals, formData)}>
+                      <Select
+                        name="advanceBankId"
+                        value={formData.advanceBankId}
+                        onChange={handleBankSelect}
+                        displayEmpty
+                      >
+                        <MenuItem value=""><em>-- Select a bank --</em></MenuItem>
+                        {bankOptionsForSelect.map(b => (
+                          <MenuItem key={b.id} value={b.id}>
+                            {b.bankName}{b.accountNumber ? ` (••••${String(b.accountNumber).slice(-4)})` : ''}
+                          </MenuItem>
+                        ))}
+                      </Select>
+                    </FormControl>
+                  </Grid>
+                )}
+
+                {/* Refund Received from Customer */}
+                <Grid size={{ xs: 12, md: 6, lg: 3 }}>
+                  <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <Payments fontSize="small" color="success" /> Refund Received from Customer (₹)
+                  </Typography>
+                  <TextField
+                    name="refundAmount"
+                    type="number"
+                    value={formData.refundAmount}
+                    onChange={handleHeaderChange}
+                    fullWidth
+                    placeholder="0.00"
+                    sx={inputStyle}
+                    inputProps={{ min: 0, step: 0.01 }}
+                  />
+                </Grid>
+
+                {/* Discount */}
+                <Grid size={{ xs: 12, md: 6, lg: 3 }}>
+                  <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <AttachMoney fontSize="small" color="error" /> Discount (₹)
+                  </Typography>
+                  <TextField
+                    name="discountAmount"
+                    type="number"
+                    value={formData.discountAmount}
+                    onChange={handleHeaderChange}
+                    fullWidth
+                    placeholder="0.00"
+                    sx={inputStyle}
+                    inputProps={{ min: 0, step: 0.01 }}
+                  />
+                </Grid>
+              </Grid>
+
+              {formData.advanceReceivedMode === 'Bank' && (
+                <Typography variant="caption" color="text.secondary" sx={{ mt: 2, display: 'block' }}>
+                  Advance will appear as <strong>Credit</strong> in Bank Reconciliation for the selected account.
+                </Typography>
+              )}
+            </Paper>
+          </Box>
+
+          {/* ─── Summary ─── */}
           <Paper elevation={0} sx={{ p: 3, mt: 4, backgroundColor: '#f8fafc', borderRadius: 2, border: '1px solid #e0e0e0' }}>
             <Grid container spacing={2}>
-              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
+              <Grid size={{ xs: 6, sm: 3 }}>
                 <Typography variant="caption" color="text.secondary">Items Selling</Typography>
                 <Typography variant="subtitle1" fontWeight="bold">₹{fmtINR(totals.itemsSellingTotal)}</Typography>
               </Grid>
-              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
+              <Grid size={{ xs: 6, sm: 3 }}>
                 <Typography variant="caption" color="text.secondary">Additional</Typography>
                 <Typography variant="subtitle1" fontWeight="bold">₹{fmtINR(totals.additionalTotal)}</Typography>
               </Grid>
-              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
+              {totals.discount > 0 && (
+                <Grid size={{ xs: 6, sm: 3 }}>
+                  <Typography variant="caption" color="success.main" fontWeight="bold">Discount</Typography>
+                  <Typography variant="subtitle1" fontWeight="bold" color="success.main">- ₹{fmtINR(totals.discount)}</Typography>
+                </Grid>
+              )}
+              <Grid size={{ xs: 6, sm: 3 }}>
                 <Typography variant="caption" color="primary" fontWeight="bold">Invoice Total</Typography>
-                <Typography variant="h6" fontWeight="900" color="primary">₹{fmtINR(totals.invoiceTotal)}</Typography>
+                <Typography variant="h6" fontWeight="900" color="primary">₹{fmtINR(totals.netTotal)}</Typography>
               </Grid>
-              <Grid size={{ xs: 6, sm: 4, md: 3 }}>
-                <Typography variant="caption" color="error" fontWeight="bold">Balance Due</Typography>
+              {totals.advance > 0 && (
+                <Grid size={{ xs: 6, sm: 3 }}>
+                  <Typography variant="caption" color="text.secondary">Advance Received</Typography>
+                  <Typography variant="subtitle1" fontWeight="bold">₹{fmtINR(totals.advance)}</Typography>
+                </Grid>
+              )}
+              {totals.refund > 0 && (
+                <Grid size={{ xs: 6, sm: 3 }}>
+                  <Typography variant="caption" color="text.secondary">Refund Received</Typography>
+                  <Typography variant="subtitle1" fontWeight="bold">₹{fmtINR(totals.refund)}</Typography>
+                </Grid>
+              )}
+              <Grid size={{ xs: 6, sm: 3 }}>
+                <Typography variant="caption" color="error" fontWeight="bold">Bill Amount</Typography>
                 <Typography variant="h6" fontWeight="900" color="error.main">₹{fmtINR(totals.balance)}</Typography>
               </Grid>
             </Grid>
@@ -1642,7 +1857,8 @@ const Invoice = () => {
                 {filteredInvoices.length > 0 ? filteredInvoices.map(inv => {
                   const itemCount = (inv.items && inv.items.length) || inv.ticketCount || 1;
                   const adv = parseFloat(inv.advanceAmount) || 0;
-                  const bal = (parseFloat(inv.totalAmount) || 0) - adv;
+                  const ref = parseFloat(inv.refundAmount) || 0;
+                  const bal = (parseFloat(inv.totalAmount) || 0) - adv - ref;
                   return (
                     <TableRow key={inv.id} hover>
                       <TableCell><Typography fontWeight="500">{inv.invoiceNumber}</Typography></TableCell>
@@ -1719,9 +1935,9 @@ const Invoice = () => {
         <DialogTitle>Confirm Delete</DialogTitle>
         <DialogContent>
           <Typography>Are you sure you want to delete invoice #{currentInvoice?.invoiceNumber}?</Typography>
-          {currentInvoice?.linkedReceiptId && (
+          {(currentInvoice?.linkedReceiptId || currentInvoice?.refundReceiptId) && (
             <Typography variant="body2" color="warning.main" sx={{ mt: 1, fontWeight: 'bold' }}>
-              ⚠️ The linked bank receipt entry (advance) will also be deleted.
+              ⚠️ The linked receipt entries (advance / refund) will also be deleted.
             </Typography>
           )}
         </DialogContent>

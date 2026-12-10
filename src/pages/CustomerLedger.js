@@ -5,15 +5,17 @@ import { format, startOfYear, endOfYear } from 'date-fns';
 import {
   Typography, Paper, FormControl, Select, MenuItem,
   Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Box,
-  Button, CircularProgress, Alert, TextField, Grid, Avatar
+  Button, CircularProgress, Alert, TextField, Grid, Avatar, Autocomplete
 } from '@mui/material';
-import { 
-  PictureAsPdf, Print, Person, CalendarToday, 
-  AccountBalanceWallet, Receipt, AccountBalance 
+import {
+  PictureAsPdf, Print, Person, CalendarToday,
+  AccountBalanceWallet, Receipt, AccountBalance, Search as SearchIcon,
+  TableChart
 } from '@mui/icons-material';
 import { jsPDF } from 'jspdf';
 import 'jspdf-autotable';
 import { useReactToPrint } from 'react-to-print';
+import * as XLSX from 'xlsx';
 
 const CustomerLedger = () => {
   const [customers, setCustomers] = useState([]);
@@ -21,7 +23,7 @@ const CustomerLedger = () => {
   const [allTransactions, setAllTransactions] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  
+
   // Set default dates to the current year
   const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
   const [endDate, setEndDate] = useState(format(endOfYear(new Date()), 'yyyy-MM-dd'));
@@ -42,7 +44,7 @@ const CustomerLedger = () => {
 
   useEffect(() => {
     if (!selectedCustomer) return;
-    
+
     const fetchLedger = async () => {
       setLoading(true);
       setError(null);
@@ -54,11 +56,21 @@ const CustomerLedger = () => {
 
         const invoices = invSnap.docs.map(d => {
           const data = d.data();
+          // Build passenger details string from invoice passengers array
+          let passengerDetails = '-';
+          if (Array.isArray(data.passengers) && data.passengers.length > 0) {
+            passengerDetails = data.passengers
+              .map(p => (typeof p === 'string' ? p : p?.name || ''))
+              .filter(Boolean)
+              .join(', ');
+            if (!passengerDetails) passengerDetails = '-';
+          }
+
           return {
             id: d.id,
             date: data.date,
             type: 'Invoice',
-            ref: data.invoiceNumber,
+            passengerDetails,
             debit: parseFloat(data.totalAmount) || 0,
             credit: 0,
             status: data.status
@@ -71,7 +83,7 @@ const CustomerLedger = () => {
             id: d.id,
             date: data.date,
             type: 'Receipt',
-            ref: data.receiptNo,
+            passengerDetails: '-', // Receipts do not have passenger info
             debit: 0,
             credit: parseFloat(data.amount) || 0,
           };
@@ -91,14 +103,14 @@ const CustomerLedger = () => {
 
   const { transactions, openingBalance, closingBalance } = useMemo(() => {
     if (allTransactions.length === 0) return { transactions: [], openingBalance: 0, closingBalance: 0 };
-    
+
     let opening = 0;
     allTransactions.filter(t => t.date < startDate).forEach(t => {
       opening += (t.debit - t.credit);
     });
 
     const rangeTxns = allTransactions.filter(t => t.date >= startDate && t.date <= endDate);
-    
+
     let running = opening;
     const withBalance = rangeTxns.map(t => {
       running += (t.debit - t.credit);
@@ -116,19 +128,24 @@ const CustomerLedger = () => {
     const doc = new jsPDF();
     doc.setFontSize(16); doc.setFont('helvetica', 'bold');
     doc.text('TRAVELWINGS - CUSTOMER LEDGER', 105, 15, { align: 'center' });
-    
+
     doc.setFontSize(10); doc.setFont('helvetica', 'normal');
     doc.text(`Customer: ${customerInfo.name}`, 15, 25);
     doc.text(`Period: ${startDate} to ${endDate}`, 15, 30);
     doc.text(`Opening Balance: Rs. ${openingBalance.toFixed(2)}`, 15, 35);
 
     const tableData = transactions.map(t => [
-      t.date, t.type, t.ref, t.debit.toFixed(2), t.credit.toFixed(2), t.balance.toFixed(2)
+      t.date,
+      t.type,
+      t.passengerDetails,
+      t.debit.toFixed(2),
+      t.credit.toFixed(2),
+      t.balance.toFixed(2)
     ]);
 
     doc.autoTable({
       startY: 45,
-      head: [['Date', 'Type', 'Ref No', 'Debit (₹)', 'Credit (₹)', 'Balance (₹)']],
+      head: [['Date', 'Type', 'Passenger Details', 'Debit (₹)', 'Credit (₹)', 'Balance (₹)']],
       body: tableData,
       headStyles: { fillColor: [25, 118, 210] },
       columnStyles: { 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' } }
@@ -136,6 +153,55 @@ const CustomerLedger = () => {
 
     doc.text(`Closing Balance: Rs. ${closingBalance.toFixed(2)}`, 15, doc.lastAutoTable.finalY + 10);
     doc.save(`Ledger_${customerInfo.name}_${startDate}_to_${endDate}.pdf`);
+  };
+
+  const exportExcel = () => {
+    if (!customerInfo) return;
+
+    // Build row data
+    const headerRows = [
+      ['TRAVELWINGS - CUSTOMER LEDGER'],
+      [],
+      ['Customer', customerInfo.name],
+      ['Period', `${startDate} to ${endDate}`],
+      ['Opening Balance (₹)', openingBalance.toFixed(2)],
+      [],
+      ['Date', 'Type', 'Passenger Name', 'Debit (₹)', 'Credit (₹)', 'Balance (₹)']
+    ];
+
+    const transactionRows = transactions.map(t => [
+      t.date,
+      t.type,
+      t.passengerDetails,
+      t.debit > 0 ? t.debit.toFixed(2) : '',
+      t.credit > 0 ? t.credit.toFixed(2) : '',
+      t.balance.toFixed(2)
+    ]);
+
+    const footerRows = [
+      [],
+      ['', '', 'Closing Balance', '', '', closingBalance.toFixed(2)]
+    ];
+
+    const aoa = [...headerRows, ...transactionRows, ...footerRows];
+
+    const worksheet = XLSX.utils.aoa_to_sheet(aoa);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Ledger');
+
+    // Auto-size columns (rough)
+    const colWidths = [
+      { wch: 12 }, // Date
+      { wch: 12 }, // Type
+      { wch: 35 }, // Passenger Name
+      { wch: 14 }, // Debit
+      { wch: 14 }, // Credit
+      { wch: 14 }  // Balance
+    ];
+    worksheet['!cols'] = colWidths;
+
+    const fileName = `Ledger_${customerInfo.name}_${startDate}_to_${endDate}.xlsx`;
+    XLSX.writeFile(workbook, fileName);
   };
 
   // ─── Custom Theme Styles ───
@@ -149,7 +215,7 @@ const CustomerLedger = () => {
 
   return (
     <Box sx={{ maxWidth: 1400, margin: '0 auto', pb: 4 }}>
-      
+
       {/* ─── HERO BANNER ─── */}
       <Box sx={{
         position: 'relative', borderRadius: 3, overflow: 'hidden', mb: 4, px: 4, py: 2.5,
@@ -193,21 +259,60 @@ const CustomerLedger = () => {
             <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
               <Person fontSize="small" color="primary" /> Select Customer
             </Typography>
-            <FormControl fullWidth sx={inputStyle}>
-              <Select value={selectedCustomer} onChange={e => setSelectedCustomer(e.target.value)} displayEmpty>
-                <MenuItem value="" disabled><em>Select a customer</em></MenuItem>
-                {customers.map(c => <MenuItem key={c.id} value={c.id}>{c.name} ({c.phone})</MenuItem>)}
-              </Select>
-            </FormControl>
+            <Autocomplete
+              options={customers}
+              getOptionLabel={(c) => (c ? `${c.name || ''}${c.phone ? ` (${c.phone})` : ''}` : '')}
+              value={customers.find(c => c.id === selectedCustomer) || null}
+              onChange={(_, value) => setSelectedCustomer(value?.id || '')}
+              isOptionEqualToValue={(a, b) => a?.id === b?.id}
+              filterOptions={(options, { inputValue }) => {
+                const term = inputValue.trim().toLowerCase();
+                if (!term) return options;
+                return options.filter(c =>
+                  (c.name || '').toLowerCase().includes(term) ||
+                  (c.phone || '').toLowerCase().includes(term) ||
+                  (c.email || '').toLowerCase().includes(term)
+                );
+              }}
+              noOptionsText="No customers found"
+              renderOption={(props, option) => (
+                <li {...props} key={option.id}>
+                  <Box>
+                    <Typography variant="body2" fontWeight="500">{option.name}</Typography>
+                    {option.phone && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {option.phone}
+                      </Typography>
+                    )}
+                  </Box>
+                </li>
+              )}
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  placeholder="Search customer by name / phone / email"
+                  sx={inputStyle}
+                  InputProps={{
+                    ...params.InputProps,
+                    startAdornment: (
+                      <>
+                        <SearchIcon sx={{ mr: 1, color: 'action.active' }} fontSize="small" />
+                        {params.InputProps.startAdornment}
+                      </>
+                    ),
+                  }}
+                />
+              )}
+            />
           </Grid>
-          
+
           <Grid size={{ xs: 12, md: 4 }}>
             <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
               <CalendarToday fontSize="small" color="success" /> Start Date
             </Typography>
             <TextField type="date" fullWidth value={startDate} onChange={e => setStartDate(e.target.value)} sx={inputStyle} />
           </Grid>
-          
+
           <Grid size={{ xs: 12, md: 4 }}>
             <Typography variant="caption" fontWeight="bold" color="text.secondary" sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 0.5 }}>
               <CalendarToday fontSize="small" color="error" /> End Date
@@ -260,6 +365,9 @@ const CustomerLedger = () => {
                 <Button startIcon={<PictureAsPdf />} variant="contained" onClick={generatePDF} sx={{ textTransform: 'none', bgcolor: '#2e7d32', '&:hover': { bgcolor: '#1b5e20' }, px: 3 }}>
                   Export PDF
                 </Button>
+                <Button startIcon={<TableChart />} variant="contained" onClick={exportExcel} sx={{ textTransform: 'none', bgcolor: '#1565c0', '&:hover': { bgcolor: '#0d47a1' }, px: 3 }}>
+                  Export Excel
+                </Button>
               </Box>
             </Box>
 
@@ -269,7 +377,7 @@ const CustomerLedger = () => {
                   <TableRow>
                     <TableCell sx={{ fontWeight: 'bold' }}>Date</TableCell>
                     <TableCell sx={{ fontWeight: 'bold' }}>Type</TableCell>
-                    <TableCell sx={{ fontWeight: 'bold' }}>Ref No</TableCell>
+                    <TableCell sx={{ fontWeight: 'bold' }}>Passenger Name</TableCell>
                     <TableCell sx={{ fontWeight: 'bold' }} align="right">Debit (₹)</TableCell>
                     <TableCell sx={{ fontWeight: 'bold' }} align="right">Credit (₹)</TableCell>
                     <TableCell sx={{ fontWeight: 'bold' }} align="right">Balance (₹)</TableCell>
@@ -284,7 +392,7 @@ const CustomerLedger = () => {
                     <TableRow key={idx} hover>
                       <TableCell>{t.date}</TableCell>
                       <TableCell>
-                        <Typography variant="caption" sx={{ 
+                        <Typography variant="caption" sx={{
                           px: 1, py: 0.5, borderRadius: 1, fontWeight: 'bold',
                           bgcolor: t.type === 'Invoice' ? '#e3f2fd' : '#e8f5e9',
                           color: t.type === 'Invoice' ? '#1976d2' : '#2e7d32'
@@ -292,7 +400,7 @@ const CustomerLedger = () => {
                           {t.type}
                         </Typography>
                       </TableCell>
-                      <TableCell>{t.ref}</TableCell>
+                      <TableCell>{t.passengerDetails}</TableCell>
                       <TableCell align="right" sx={{ color: t.debit > 0 ? 'error.main' : 'inherit' }}>{t.debit > 0 ? t.debit.toFixed(2) : '-'}</TableCell>
                       <TableCell align="right" sx={{ color: t.credit > 0 ? 'success.main' : 'inherit' }}>{t.credit > 0 ? t.credit.toFixed(2) : '-'}</TableCell>
                       <TableCell align="right" sx={{ fontWeight: 'bold' }}>{t.balance.toFixed(2)}</TableCell>

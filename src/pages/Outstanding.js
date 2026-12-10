@@ -12,7 +12,7 @@ import {
   TableCell, TableContainer, TableHead, TableRow, Paper,
   MenuItem, IconButton, Dialog, DialogTitle, DialogContent,
   DialogActions, Alert, CircularProgress, Grid, Avatar,
-  Divider, Chip
+  Divider, Chip, Autocomplete
 } from '@mui/material';
 import {
   PictureAsPdf as PictureAsPdfIcon, Delete,
@@ -45,7 +45,7 @@ const Outstanding = () => {
   const [invoices, setInvoices] = useState([]);
   const [receipts, setReceipts] = useState([]);
   const [outstandings, setOutstandings] = useState([]);
-  const [cancellations, setCancellations] = useState([]);          // NEW
+  const [cancellations, setCancellations] = useState([]);
   const [selectedCustomer, setSelectedCustomer] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState(today);
@@ -112,7 +112,7 @@ const Outstanding = () => {
       setReceipts(snap.docs.map(d => ({ ...d.data(), id: d.id })));
     }, e => console.error('Receipt listener error:', e));
 
-    // NEW: listen to cancellations (manual + invoice) so we can exclude matched invoices
+    // Listen to cancellations (manual + invoice) so we can exclude matched invoices
     const stopCancellations = onSnapshot(collection(db, 'cancellations'), snap => {
       setCancellations(snap.docs.map(d => ({ ...d.data(), id: d.id })));
     }, e => console.error('Cancellations listener error:', e));
@@ -126,13 +126,6 @@ const Outstanding = () => {
     };
   }, [fetchInitialData]);
 
-  /* ───────────────────────── MANUAL CANCELLATIONS ─────────────────────────
-     Manual cancellation entries are stored in the `cancellations` collection
-     by Cancellation.js with status = 'completed_manual'.
-     We exclude any invoice whose invoiceNumber matches a manual cancellation
-     (case-insensitive, punctuation-insensitive) from all outstanding views.
-  ────────────────────────────────────────────────────────────────────────── */
-
   const manualCancellations = useMemo(
     () => cancellations
       .filter(c => c.status === 'completed_manual')
@@ -140,7 +133,6 @@ const Outstanding = () => {
     [cancellations]
   );
 
-  // Map: normalizedInvoiceNumber -> manual cancellation record
   const manualCancellationMap = useMemo(() => {
     const map = new Map();
     manualCancellations.forEach(mc => {
@@ -164,12 +156,9 @@ const Outstanding = () => {
     (sum, mc) => sum + (Number(mc.netRefundAmount) || 0), 0
   );
 
-  /* ───────────────────────── OUTSTANDINGS ───────────────────────── */
-
   const consolidatedOutstandings = useMemo(() => {
     const map = new Map();
     [...outstandings]
-      // NEW: drop outstanding records whose invoice is manually cancelled
       .filter(record => {
         const inv = invoices.find(i => i.id === record.invoiceId);
         if (!inv) return true;
@@ -228,7 +217,7 @@ const Outstanding = () => {
 
   const buildAllOutstandingRows = () => invoices
     .filter(inv => inv.status !== 'cancelled')
-    .filter(inv => !isInvoiceManuallyCancelled(inv))                 // NEW
+    .filter(inv => !isInvoiceManuallyCancelled(inv))
     .map(inv => {
       const { paid, due } = getInvoiceDue(inv);
       const customer = customers.find(c => c.id === inv.customerId);
@@ -351,7 +340,7 @@ const Outstanding = () => {
         const invDate = dateValue(inv.date);
         return inv.customerId === selectedCustomer &&
           inv.status !== 'cancelled' &&
-          !isInvoiceManuallyCancelled(inv) &&                         // NEW
+          !isInvoiceManuallyCancelled(inv) &&
           invDate >= fromDate && invDate <= toDate;
       })
       .map(inv => {
@@ -374,8 +363,8 @@ const Outstanding = () => {
 
   const customerName = customers.find(c => c.id === selectedCustomer)?.name || '';
 
-  const handleCustomerChange = (e) => {
-    setSelectedCustomer(e.target.value);
+  const handleCustomerChange = (value) => {
+    setSelectedCustomer(value?.id || '');
     setAllocations({});
     setError('');
     setSuccess('');
@@ -496,7 +485,7 @@ const Outstanding = () => {
 
   const summary = invoices
     .filter(inv => inv.status !== 'cancelled')
-    .filter(inv => !isInvoiceManuallyCancelled(inv))                 // NEW
+    .filter(inv => !isInvoiceManuallyCancelled(inv))
     .reduce((acc, inv) => {
       const { paid, due } = getInvoiceDue(inv);
       acc.total += Number(inv.totalAmount) || 0;
@@ -560,17 +549,56 @@ const Outstanding = () => {
             <Typography variant="caption" fontWeight="bold" color="text.secondary">
               <Person fontSize="inherit" /> SELECT CUSTOMER *
             </Typography>
-            <TextField
-              select fullWidth value={selectedCustomer} onChange={handleCustomerChange}
-              sx={inputStyle} placeholder="Select customer" disabled={loading}
-            >
-              <MenuItem value="" disabled>Select a customer</MenuItem>
-              {customers.filter(c => c.isActive !== false || c.id === selectedCustomer).map(c => (
-                <MenuItem key={c.id} value={c.id}>
-                  {c.name}{c.phone ? ` (${c.phone})` : ''}{c.isActive === false ? ' [Inactive]' : ''}
-                </MenuItem>
-              ))}
-            </TextField>
+            <Autocomplete
+              options={customers.filter(c => c.isActive !== false || c.id === selectedCustomer)}
+              getOptionLabel={(c) =>
+                c ? `${c.name || ''}${c.phone ? ` (${c.phone})` : ''}` : ''
+              }
+              value={customers.find(c => c.id === selectedCustomer) || null}
+              onChange={(_, value) => handleCustomerChange(value)}
+              isOptionEqualToValue={(a, b) => a?.id === b?.id}
+              disabled={loading}
+              filterOptions={(options, { inputValue }) => {
+                const term = inputValue.trim().toLowerCase();
+                if (!term) return options;
+                return options.filter(c =>
+                  (c.name || '').toLowerCase().includes(term) ||
+                  (c.phone || '').toLowerCase().includes(term) ||
+                  (c.email || '').toLowerCase().includes(term)
+                );
+              }}
+              noOptionsText="No customers found"
+              renderOption={(props, option) => (
+                <li {...props} key={option.id}>
+                  <Box>
+                    <Typography variant="body2" fontWeight="500">
+                      {option.name}{option.isActive === false ? ' [Inactive]' : ''}
+                    </Typography>
+                    {option.phone && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {option.phone}
+                      </Typography>
+                    )}
+                  </Box>
+                </li>
+              )}
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  placeholder="Search customer by name / phone / email"
+                  sx={inputStyle}
+                  InputProps={{
+                    ...params.InputProps,
+                    startAdornment: (
+                      <>
+                        <Search sx={{ mr: 1, color: 'action.active' }} fontSize="small" />
+                        {params.InputProps.startAdornment}
+                      </>
+                    )
+                  }}
+                />
+              )}
+            />
           </Grid>
           <Grid size={{ xs: 12, sm: 6, md: 2 }}>
             <Typography variant="caption" fontWeight="bold" color="text.secondary">FROM DATE *</Typography>
@@ -727,7 +755,6 @@ const Outstanding = () => {
         </Box>
       </Paper>
 
-
       <Paper elevation={0} sx={{ p: { xs: 2, md: 3 }, mb: 3, border: '1px solid #d7e2ef', borderRadius: 3 }}>
         <Box display="flex" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={2}>
           <Box>
@@ -808,7 +835,7 @@ const Outstanding = () => {
           </Box>
         )}
 
-        {/* ─── NEW: MANUAL CANCELLATIONS PANEL ─── */}
+        {/* MANUAL CANCELLATIONS PANEL */}
         <Divider sx={{ my: 3 }} />
         <Box display="flex" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={2} mb={2}>
           <Box>
