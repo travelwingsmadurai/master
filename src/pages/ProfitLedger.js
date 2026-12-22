@@ -222,38 +222,6 @@ const ProfitLedger = () => {
     });
   }, [vouchers, dateRange, matchesSupplier]);
 
-  /* ---------- group vouchers ---------- */
-  const voucherGroups = useMemo(() => {
-    const groups = {};
-    filteredVouchers.forEach((voucher) => {
-      const keys = new Set();
-      if (voucher.supplierId) keys.add(`id:${String(voucher.supplierId)}`);
-      if (voucher.supplierName) keys.add(`name:${norm(voucher.supplierName)}`);
-      if (!keys.size) keys.add('unknown');
-      keys.forEach((k) => {
-        (groups[k] ||= []).push(voucher);
-      });
-    });
-    return groups;
-  }, [filteredVouchers]);
-
-  const getVouchersForInvoice = useCallback((invoice) => {
-    const out = [];
-    const seen = new Set();
-    const keys = [];
-    if (invoice.supplierId) keys.push(`id:${String(invoice.supplierId)}`);
-    if (invoice.supplierName) keys.push(`name:${norm(invoice.supplierName)}`);
-    keys.forEach((k) => {
-      (voucherGroups[k] || []).forEach((v) => {
-        if (!seen.has(v.id)) {
-          seen.add(v.id);
-          out.push(v);
-        }
-      });
-    });
-    return out;
-  }, [voucherGroups]);
-
   /* ---------- totals ---------- */
   const totalAmount = filteredInvoices.reduce((s, x) => s + x.amount, 0);
   const totalSupplierAmount = filteredInvoices.reduce((s, x) => s + x.supplierAmount, 0);
@@ -326,26 +294,18 @@ const ProfitLedger = () => {
 
       const head = [[
         'Date', 'Invoice #', 'Customer', 'Supplier',
-        'Voucher Details', 'Supplier Amt (Rs.)',
-        'Bill Amt (Rs.)', 'Earnings (Rs.)',
+        'Supplier Amt (Rs.)', 'Bill Amt (Rs.)', 'Earnings (Rs.)',
       ]];
 
-      const body = filteredInvoices.map((entry) => {
-        const list = getVouchersForInvoice(entry);
-        const voucherDetails = list.length
-          ? list.map((v) => `#${v.voucherNo} (Rs.${money(v.amount)})`).join('\n')
-          : '-';
-        return [
-          entry.date || '-',
-          String(entry.invoiceNumber || '-'),
-          entry.customerName || '-',
-          entry.supplierName || '-',
-          voucherDetails,
-          money(entry.supplierAmount),
-          money(entry.amount),
-          money(entry.profit),
-        ];
-      });
+      const body = filteredInvoices.map((entry) => [
+        entry.date || '-',
+        String(entry.invoiceNumber || '-'),
+        entry.customerName || '-',
+        entry.supplierName || '-',
+        money(entry.supplierAmount),
+        money(entry.amount),
+        money(entry.profit),
+      ]);
 
       autoTable(doc, {
         head, body,
@@ -372,15 +332,14 @@ const ProfitLedger = () => {
         columnStyles: {
           0: { cellWidth: 22, halign: 'center' },
           1: { cellWidth: 30, halign: 'left' },
-          2: { cellWidth: 45, halign: 'left' },
-          3: { cellWidth: 35, halign: 'left' },
-          4: { cellWidth: 50, halign: 'left' },
-          5: { cellWidth: 30, halign: 'right' },
-          6: { cellWidth: 25, halign: 'right' },
-          7: { cellWidth: 25, halign: 'right', fontStyle: 'bold' },
+          2: { cellWidth: 60, halign: 'left' },
+          3: { cellWidth: 50, halign: 'left' },
+          4: { cellWidth: 40, halign: 'right' },
+          5: { cellWidth: 35, halign: 'right' },
+          6: { cellWidth: 40, halign: 'right', fontStyle: 'bold' },
         },
         didParseCell: (data) => {
-          if (data.section === 'body' && data.column.index === 7) {
+          if (data.section === 'body' && data.column.index === 6) {
             const val = parseFloat(String(data.cell.raw).replace(/,/g, ''));
             data.cell.styles.textColor = val < 0 ? [183, 28, 28] : [27, 112, 67];
           }
@@ -610,13 +569,12 @@ const ProfitLedger = () => {
         </Box>
 
         <TableContainer sx={{ overflowX: 'auto' }}>
-          <Table sx={{ minWidth: 1250 }}>
+          <Table sx={{ minWidth: 1050 }}>
             <TableHead sx={{ bgcolor: '#e3f2fd' }}>
               <TableRow>
                 {[
                   'Date', 'Invoice #', 'Customer', 'Supplier',
-                  'Payment Voucher Details', 'Supplier Amount (₹)',
-                  'Bill Amount (₹)', 'Earnings (₹)',
+                  'Supplier Amount (₹)', 'Bill Amount (₹)', 'Earnings (₹)',
                 ].map((h) => (
                   <TableCell key={h} sx={{ fontWeight: 'bold' }}>{h}</TableCell>
                 ))}
@@ -625,46 +583,30 @@ const ProfitLedger = () => {
             <TableBody>
               {loading ? (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 5 }}>
+                  <TableCell colSpan={7} align="center" sx={{ py: 5 }}>
                     <CircularProgress />
                   </TableCell>
                 </TableRow>
               ) : filteredInvoices.length > 0 ? (
-                filteredInvoices.map((entry) => {
-                  const supplierVouchers = getVouchersForInvoice(entry);
-                  return (
-                    <TableRow key={entry.id} hover>
-                      <TableCell>{entry.date || '-'}</TableCell>
-                      <TableCell><Typography fontWeight="bold">{entry.invoiceNumber}</Typography></TableCell>
-                      <TableCell>{entry.customerName || '-'}</TableCell>
-                      <TableCell>{entry.supplierName || '-'}</TableCell>
-                      <TableCell sx={{ minWidth: 230 }}>
-                        {supplierVouchers.length > 0 ? (
-                          supplierVouchers.map((v) => (
-                            <Box key={v.id} sx={{ mb: 1, p: 1, borderRadius: 1, bgcolor: '#f3e5f5' }}>
-                              <Typography fontWeight="bold" variant="body2">Voucher #{v.voucherNo}</Typography>
-                              <Typography variant="caption" display="block">Date: {v.date}</Typography>
-                              <Typography variant="body2" color="secondary.main" fontWeight="bold">₹{money(v.amount)}</Typography>
-                            </Box>
-                          ))
-                        ) : (
-                          <Typography color="text.secondary">No vouchers</Typography>
-                        )}
-                      </TableCell>
-                      <TableCell align="right">₹{money(entry.supplierAmount)}</TableCell>
-                      <TableCell align="right">₹{money(entry.amount)}</TableCell>
-                      <TableCell
-                        align="right"
-                        sx={{ fontWeight: 'bold', color: entry.profit >= 0 ? 'success.main' : 'error.main' }}
-                      >
-                        ₹{money(entry.profit)}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })
+                filteredInvoices.map((entry) => (
+                  <TableRow key={entry.id} hover>
+                    <TableCell>{entry.date || '-'}</TableCell>
+                    <TableCell><Typography fontWeight="bold">{entry.invoiceNumber}</Typography></TableCell>
+                    <TableCell>{entry.customerName || '-'}</TableCell>
+                    <TableCell>{entry.supplierName || '-'}</TableCell>
+                    <TableCell align="right">₹{money(entry.supplierAmount)}</TableCell>
+                    <TableCell align="right">₹{money(entry.amount)}</TableCell>
+                    <TableCell
+                      align="right"
+                      sx={{ fontWeight: 'bold', color: entry.profit >= 0 ? 'success.main' : 'error.main' }}
+                    >
+                      ₹{money(entry.profit)}
+                    </TableCell>
+                  </TableRow>
+                ))
               ) : (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 5 }}>
+                  <TableCell colSpan={7} align="center" sx={{ py: 5 }}>
                     {hasActiveFilter
                       ? 'No records found in the selected date range.'
                       : 'No records found. Try widening the date range.'}
