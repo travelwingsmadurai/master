@@ -6,6 +6,7 @@ import {
 import { db } from '../config/firebase';
 import { jsPDF } from 'jspdf';
 import 'jspdf-autotable';
+import * as XLSX from 'xlsx';
 import { format } from 'date-fns';
 import {
   TextField, Button, Typography, Box, Table, TableBody,
@@ -15,13 +16,64 @@ import {
   Divider, Chip, Autocomplete
 } from '@mui/material';
 import {
-  PictureAsPdf as PictureAsPdfIcon, Delete,
+  PictureAsPdf as PictureAsPdfIcon, TableChart as TableChartIcon, Delete,
   AccountBalanceWallet, Person, Receipt,
   CalendarToday, Add, Clear, Search, Save, Print, Visibility,
   Warning
 } from '@mui/icons-material';
 
-const money = (value) => (Number(value) || 0).toFixed(2);
+const amountValue = value => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : 0;
+};
+const money = value => (Number(value) || 0).toFixed(2);
+const isCashMode = mode => String(mode || '').trim().toLowerCase() === 'cash';
+const allocationList = receipt => Array.isArray(receipt?.allocations) && receipt.allocations.length
+  ? receipt.allocations
+  : (Array.isArray(receipt?.billAllocations) ? receipt.billAllocations : []);
+const allocationAmount = a => amountValue(a.amount ?? a.allocatedAmount ?? a.paidAmount ?? a.receivedAmount);
+const allocationInvoiceNo = a => String(a.invoiceNumber || a.invoiceNo || a.billNumber || a.ref || '');
+const resolveInvoice = (a, customerInvoices) => {
+  const id = String(a.invoiceId || a.billId || '');
+  const exact = id && customerInvoices.find(inv => inv.id === id);
+  if (exact) return exact;
+  const number = allocationInvoiceNo(a);
+  const matches = number ? customerInvoices.filter(inv => String(inv.invoiceNumber || '') === number) : [];
+  return matches.length === 1 ? matches[0] : undefined;
+};
+
+// Cash and other receipts represent credits, not debits. Only identified
+// invoice allocations reduce invoice dues; excess is a separate customer credit.
+const buildReceiptCredits = (invoices, receipts) => {
+  const groups = new Map();
+  const invoicesById = new Map(invoices.map(inv => [String(inv.id), inv]));
+  const paid = new Map();
+  for (const inv of invoices) {
+    if (!groups.has(inv.customerId)) groups.set(inv.customerId, []);
+    groups.get(inv.customerId).push(inv);
+  }
+  for (const receipt of receipts) {
+    for (const a of allocationList(receipt)) {
+      const invoice = receipt.customerId
+        ? resolveInvoice(a, groups.get(receipt.customerId) || [])
+        : invoicesById.get(String(a.invoiceId || a.billId || ''));
+      if (!invoice) continue;
+      paid.set(invoice.id, amountValue((paid.get(invoice.id) || 0) + allocationAmount(a)));
+    }
+  }
+  return paid;
+};
+
+// Paid may appear both in outstandings.amountPaid and the receipt allocations.
+// Take the cumulative maximum, never sum the same cash payment twice.
+const calculateInvoiceBalance = (inv, outstandingRecord, receiptAllocated = 0) => {
+  const total = amountValue(inv.totalAmount ?? inv.ticketPrice ?? 0);
+  const advance = amountValue(inv.advanceAmount);
+  const invoicePaid = amountValue(inv.paidAmount ?? inv.amountPaid ?? inv.receivedAmount ?? inv.totalPaid);
+  const outstandingPaid = amountValue(outstandingRecord?.amountPaid);
+  const paid = Math.min(total, Math.max(outstandingPaid, invoicePaid, advance + amountValue(receiptAllocated)));
+  return { total, paid: amountValue(paid), due: amountValue(total - paid) };
+};
 
 const dateValue = (value) => {
   if (!value) return '';
@@ -58,7 +110,7 @@ const Outstanding = () => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [showAllOutstanding, setShowAllOutstanding] = useState(false);
-  const [allOutstandingRows, setAllOutstandingRows] = useState([]);
+  const [savedReportView, setSavedReportView] = useState(null);
   const [outstandingSearch, setOutstandingSearch] = useState('');
   const [savedReports, setSavedReports] = useState([]);
 
@@ -73,7 +125,7 @@ const Outstanding = () => {
       setInvoices(invoiceSnap.docs.map(d => ({
         ...d.data(),
         id: d.id,
-        totalAmount: Number(d.data().totalAmount) || 0
+        totalAmount: amountValue(d.data().totalAmount ?? d.data().ticketPrice ?? 0)
       })));
     } catch (e) {
       console.error('Error fetching outstanding data:', e);
@@ -162,49 +214,24 @@ const Outstanding = () => {
       .filter(record => {
         const inv = invoices.find(i => i.id === record.invoiceId);
         if (!inv) return true;
-        return !isInvoiceManuallyCancelled(inv);
+        return inv.status !== 'cancelled' && !isInvoiceManuallyCancelled(inv);
       })
       .sort((a, b) => dateValue(a.date).localeCompare(dateValue(b.date)))
       .forEach(record => map.set(record.invoiceId, record));
     return [...map.values()];
   }, [outstandings, invoices, isInvoiceManuallyCancelled]);
 
+  const receiptCredits = useMemo(() => buildReceiptCredits(invoices, receipts), [invoices, receipts]);
+
+  const outstandingRecordsByInvoice = useMemo(
+    () => new Map(consolidatedOutstandings.map(record => [record.invoiceId, record])),
+    [consolidatedOutstandings]
+  );
+
   const getInvoiceDue = (inv) => {
-    const invoiceTotal = Math.max(0, Number(inv.totalAmount) || 0);
-    const advancePaid  = Math.max(0, Number(inv.advanceAmount) || 0);
-
-    const outstandingRecord = consolidatedOutstandings.find(o => o.invoiceId === inv.id);
-    const outstandingPaid   = outstandingRecord ? Math.max(0, Number(outstandingRecord.amountPaid) || 0) : 0;
-    const invoicePaid       = Math.max(0, Number(
-      inv.paidAmount ?? inv.amountPaid ?? inv.receivedAmount ?? inv.totalPaid ?? 0
-    ) || 0);
-
-    let receiptAllocated = 0;
-    receipts.forEach(receipt => {
-      const allocationLists = Array.isArray(receipt.allocations) && receipt.allocations.length
-        ? receipt.allocations
-        : (Array.isArray(receipt.billAllocations) ? receipt.billAllocations : []);
-      allocationLists.forEach(allocation => {
-        const matchesInvoice =
-          String(allocation.invoiceId || allocation.billId || '') === String(inv.id) ||
-          (
-            String(allocation.invoiceNumber || allocation.invoiceNo || allocation.billNumber || allocation.ref || '') !== '' &&
-            String(allocation.invoiceNumber || allocation.invoiceNo || allocation.billNumber || allocation.ref) === String(inv.invoiceNumber || '')
-          );
-        if (matchesInvoice) {
-          receiptAllocated += Math.max(0, Number(
-            allocation.amount ?? allocation.allocatedAmount ?? allocation.paidAmount ?? allocation.receivedAmount ?? 0
-          ) || 0);
-        }
-      });
-    });
-
-    const paid = Math.min(
-      invoiceTotal,
-      Math.max(outstandingPaid, invoicePaid, advancePaid + receiptAllocated)
-    );
-
-    return { paid, due: Math.max(0, invoiceTotal - paid), outstandingRecord };
+    const outstandingRecord = outstandingRecordsByInvoice.get(inv.id);
+    const receiptAllocated = receiptCredits.get(inv.id) || 0;
+    return { ...calculateInvoiceBalance(inv, outstandingRecord, receiptAllocated), outstandingRecord };
   };
 
   const overdueDaysFor = (invoiceDate) => {
@@ -242,12 +269,29 @@ const Outstanding = () => {
     .filter(row => row.remainingAmount > 0.009)
     .sort((a, b) => b.overdueDays - a.overdueDays || a.customerName.localeCompare(b.customerName));
 
+  // Live views and exports update whenever invoice/receipt/payment snapshots change.
+  // Opening a previously saved report intentionally shows its historical figures.
+  const liveOutstandingRows = useMemo(() => buildAllOutstandingRows(),
+    [invoices, customers, receiptCredits, outstandingRecordsByInvoice, isInvoiceManuallyCancelled, today]);
+  const allOutstandingRows = savedReportView ? savedReportView.rows : liveOutstandingRows;
+  const viewAsOfDate = savedReportView ? savedReportView.asOfDate : today;
+
   const refreshAllOutstanding = () => {
-    const rows = buildAllOutstandingRows();
-    setAllOutstandingRows(rows);
+    setSavedReportView(null);
     setShowAllOutstanding(true);
-    if (!rows.length) setSuccess('No unpaid invoice balances were found.');
+    if (!liveOutstandingRows.length) setSuccess('No unpaid invoice balances were found.');
   };
+
+  // Older unallocated cash cannot safely be matched to invoices automatically:
+  // the payment might already have been entered as a manual adjustment.
+  const historicalCashToReview = useMemo(() => receipts.filter(receipt => {
+    if (!isCashMode(receipt.paymentMode) || receipt.cashAllocationPolicy === 'invoice_credit_v1') return false;
+    const allocated = allocationList(receipt).reduce((sum, a) => sum + allocationAmount(a), 0);
+    if (amountValue(receipt.amount) - allocated <= 0.009) return false;
+    const receiptDate = dateValue(receipt.date);
+    return receipt.customerId && liveOutstandingRows.some(row => row.customerId === receipt.customerId &&
+      (!receiptDate || !row.invoiceDate || row.invoiceDate <= receiptDate));
+  }), [receipts, liveOutstandingRows]);
 
   const filteredAllOutstanding = allOutstandingRows.filter(row => {
     const q = outstandingSearch.trim().toLowerCase();
@@ -258,7 +302,7 @@ const Outstanding = () => {
   const allOutstandingTotal = allOutstandingRows.reduce((sum, row) => sum + row.remainingAmount, 0);
 
   const saveOutstandingReport = async () => {
-    const rows = buildAllOutstandingRows();
+    const rows = liveOutstandingRows;
     if (!rows.length) {
       setError('There are no outstanding balances to save.');
       return;
@@ -274,7 +318,7 @@ const Outstanding = () => {
         savedAt: new Date().toISOString()
       };
       await addDoc(collection(db, 'outstandingReports'), report);
-      setAllOutstandingRows(rows);
+      setSavedReportView(null);
       setShowAllOutstanding(true);
       setSuccess('Outstanding report saved successfully.');
     } catch (e) {
@@ -285,7 +329,8 @@ const Outstanding = () => {
     }
   };
 
-  const exportOutstandingRowsPDF = (rows, filename = 'outstanding_report') => {
+  const exportOutstandingRowsPDF = (rows, filename = 'outstanding_report', asOfDate = today) => {
+    const exportDate = dateValue(asOfDate) || today;
     const pdf = new jsPDF({ orientation: 'landscape' });
     const total = rows.reduce((sum, row) => sum + Number(row.remainingAmount || 0), 0);
     pdf.setFontSize(16);
@@ -293,7 +338,7 @@ const Outstanding = () => {
     pdf.text('OUTSTANDING PAYMENTS REPORT', 148, 14, { align: 'center' });
     pdf.setFontSize(9);
     pdf.setFont('helvetica', 'normal');
-    pdf.text(`As of ${today} | Total outstanding: INR ${money(total)}`, 148, 21, { align: 'center' });
+    pdf.text(`As of ${exportDate} | Total outstanding: INR ${money(total)}`, 148, 21, { align: 'center' });
     pdf.autoTable({
       startY: 27,
       head: [['Customer', 'Phone', 'Invoice No.', 'Invoice Date', 'Due Date', 'Invoice Amount', 'Paid', 'Pending', 'Overdue']],
@@ -308,10 +353,76 @@ const Outstanding = () => {
       headStyles: { fillColor: [25, 75, 130] },
       columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } }
     });
-    pdf.save(`${filename}_${today.replace(/-/g, '')}.pdf`);
+    pdf.save(`${filename}_${exportDate.replace(/-/g, '')}.pdf`);
   };
 
-  const printOutstandingRows = (rows) => {
+  // Export the same rows as the PDF, in a genuine Excel (.xlsx) workbook.
+  const exportOutstandingRowsExcel = (rows, filename = 'outstanding_report', asOfDate = today) => {
+    if (!Array.isArray(rows) || rows.length === 0) {
+      setError('There are no outstanding balances to export.');
+      return;
+    }
+
+    try {
+      const numeric = value => {
+        const number = Number(value);
+        return Number.isFinite(number) ? Number(number.toFixed(2)) : 0;
+      };
+
+      const total = key => Number(rows.reduce((sum, row) => sum + numeric(row[key]), 0).toFixed(2));
+
+      const excelRows = [
+        ['Customer', 'Phone', 'Invoice No.', 'Invoice Date', 'Due Date',
+          'Invoice Amount (INR)', 'Paid (INR)', 'Pending (INR)', 'Overdue'],
+        ...rows.map(row => [
+          String(row.customerName || ''),
+          // Preserve leading zeros and long invoice references as Excel text.
+          String(row.phone ?? ''),
+          String(row.invoiceNumber ?? ''),
+          dateValue(row.invoiceDate) || '',
+          dateValue(row.dueDate) || '',
+          numeric(row.totalAmount),
+          numeric(row.amountPaid),
+          numeric(row.remainingAmount),
+          Number(row.overdueDays) > 0 ? `Overdue Day ${row.overdueDays}` : 'Not overdue'
+        ]),
+        ['TOTAL', '', '', '', '', total('totalAmount'), total('amountPaid'), total('remainingAmount'), '']
+      ];
+
+      const worksheet = XLSX.utils.aoa_to_sheet(excelRows);
+
+      worksheet['!cols'] = [
+        { wch: 28 }, { wch: 19 }, { wch: 21 }, { wch: 15 }, { wch: 15 },
+        { wch: 23 }, { wch: 17 }, { wch: 19 }, { wch: 23 }
+      ];
+
+      // Filter only the invoice rows, keeping the totals outside the filter.
+      worksheet['!autofilter'] = { ref: `A1:I${rows.length + 1}` };
+
+      // Keep financial values numeric and display two decimal places in Excel.
+      for (let row = 1; row < excelRows.length; row++) {
+        for (let col = 5; col <= 7; col++) {
+          const address = XLSX.utils.encode_cell({ r: row, c: col });
+          if (worksheet[address]) worksheet[address].z = '#,##0.00';
+        }
+      }
+
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Outstanding Payments');
+
+      const exportDate = dateValue(asOfDate) || today;
+      XLSX.writeFile(workbook, `${filename}_${exportDate.replace(/-/g, '')}.xlsx`);
+      setError('');
+      setSuccess('Outstanding report exported to Excel successfully.');
+    } catch (e) {
+      console.error('Excel export failed:', e);
+      setSuccess('');
+      setError('Unable to export the outstanding report to Excel. Please try again.');
+    }
+  };
+
+  const printOutstandingRows = (rows, asOfDate = today) => {
+    const exportDate = dateValue(asOfDate) || today;
     const total = rows.reduce((sum, row) => sum + Number(row.remainingAmount || 0), 0);
     const win = window.open('', '_blank');
     if (!win) {
@@ -325,7 +436,7 @@ const Outstanding = () => {
       th,td{border:1px solid #bbb;padding:7px;font-size:11px;text-align:left}
       th{background:#eaf1f8} .num{text-align:right}
     </style></head><body><h2>OUTSTANDING PAYMENTS REPORT</h2>
-    <p>As of ${today} | Total outstanding: ₹${money(total)}</p>
+    <p>As of ${exportDate} | Total outstanding: ₹${money(total)}</p>
     <table><thead><tr><th>Customer</th><th>Phone</th><th>Invoice No.</th><th>Invoice Date</th><th>Due Date</th><th>Invoice Amount</th><th>Paid</th><th>Pending</th><th>Overdue</th></tr></thead>
     <tbody>${rows.map(row => `<tr><td>${row.customerName}</td><td>${row.phone || '-'}</td><td>${row.invoiceNumber}</td><td>${row.invoiceDate || '-'}</td><td>${row.dueDate || '-'}</td><td class="num">${money(row.totalAmount)}</td><td class="num">${money(row.amountPaid)}</td><td class="num">${money(row.remainingAmount)}</td><td>${row.overdueDays > 0 ? `Day ${row.overdueDays}` : 'Not overdue'}</td></tr>`).join('')}</tbody></table>
     <script>window.onload=()=>window.print()</script></body></html>`;
@@ -337,7 +448,7 @@ const Outstanding = () => {
     if (!selectedCustomer || !fromDate || !toDate || fromDate > toDate) return [];
     return invoices
       .filter(inv => {
-        const invDate = dateValue(inv.date);
+        const invDate = dateValue(inv.date || inv.invoiceDate || inv.createdAt);
         return inv.customerId === selectedCustomer &&
           inv.status !== 'cancelled' &&
           !isInvoiceManuallyCancelled(inv) &&
@@ -461,6 +572,12 @@ const Outstanding = () => {
 
   const confirmDelete = async () => {
     if (!outstandingToDelete) return;
+    if ((receiptCredits.get(outstandingToDelete.invoiceId) || 0) > 0.009) {
+      setDeleteDialogOpen(false);
+      setOutstandingToDelete(null);
+      setError('This balance includes a receipt payment. Edit or delete the receipt in Receipt Management rather than removing the cumulative payment here.');
+      return;
+    }
     try {
       setSaving(true);
       await deleteDoc(doc(db, 'outstandings', outstandingToDelete.id));
@@ -479,8 +596,11 @@ const Outstanding = () => {
   };
 
   const generatePDF = () => {
-    const rows = buildAllOutstandingRows();
-    exportOutstandingRowsPDF(rows, 'outstanding_records');
+    exportOutstandingRowsPDF(liveOutstandingRows, 'outstanding_records');
+  };
+
+  const generateExcel = () => {
+    exportOutstandingRowsExcel(liveOutstandingRows, 'outstanding_records');
   };
 
   const summary = invoices
@@ -517,6 +637,14 @@ const Outstanding = () => {
 
       {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
       {success && <Alert severity="success" sx={{ mb: 2 }} onClose={() => setSuccess('')}>{success}</Alert>}
+
+      {historicalCashToReview.length > 0 && (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          {historicalCashToReview.length} older cash receipt(s) have unallocated credit and may relate to unpaid bills.
+          In Receipt Management, edit the receipt, verify that the payment was not already entered here, and allocate it to the correct invoice(s).
+          These payments are not new debts; do not apply them twice.
+        </Alert>
+      )}
 
       {/* Manual cancellations info banner */}
       {manualCancellations.length > 0 && (
@@ -769,6 +897,11 @@ const Outstanding = () => {
         </Box>
         {showAllOutstanding && (
           <Box mt={3}>
+            {savedReportView && (
+              <Alert severity="info" sx={{ mb: 2 }}>
+                Viewing a saved historical report as of {viewAsOfDate}. Choose Show All Outstanding to return to current balances.
+              </Alert>
+            )}
             <Grid container spacing={2} mb={2}>
               <Grid size={{ xs: 12, sm: 4 }}>
                 <Paper variant="outlined" sx={{ p: 2 }}>
@@ -792,11 +925,13 @@ const Outstanding = () => {
             <Box display="flex" gap={1.5} flexWrap="wrap" mb={2}>
               <TextField size="small" label="Search customer / invoice" value={outstandingSearch}
                 onChange={e => setOutstandingSearch(e.target.value)} sx={{ minWidth: 260 }} />
-              <Button variant="outlined" startIcon={<Save />} onClick={saveOutstandingReport} disabled={saving || !allOutstandingRows.length}>Save Report</Button>
+              <Button variant="outlined" startIcon={<Save />} onClick={saveOutstandingReport} disabled={saving || !!savedReportView || !allOutstandingRows.length}>Save Report</Button>
               <Button variant="outlined" startIcon={<PictureAsPdfIcon />}
-                onClick={() => exportOutstandingRowsPDF(filteredAllOutstanding)} disabled={!filteredAllOutstanding.length}>Export PDF</Button>
+                onClick={() => exportOutstandingRowsPDF(filteredAllOutstanding, 'outstanding_report', viewAsOfDate)} disabled={!filteredAllOutstanding.length}>Export PDF</Button>
+              <Button variant="outlined" color="success" startIcon={<TableChartIcon />}
+                onClick={() => exportOutstandingRowsExcel(filteredAllOutstanding, 'outstanding_report', viewAsOfDate)} disabled={!filteredAllOutstanding.length}>Export Excel</Button>
               <Button variant="outlined" startIcon={<Print />}
-                onClick={() => printOutstandingRows(filteredAllOutstanding)} disabled={!filteredAllOutstanding.length}>Print</Button>
+                onClick={() => printOutstandingRows(filteredAllOutstanding, viewAsOfDate)} disabled={!filteredAllOutstanding.length}>Print</Button>
             </Box>
             <TableContainer component={Paper} variant="outlined">
               <Table size="small">
@@ -926,12 +1061,18 @@ const Outstanding = () => {
                   <TableCell align="right">{money(report.totalOutstanding)}</TableCell>
                   <TableCell align="center">
                     <Button size="small" onClick={() => {
-                      setAllOutstandingRows(report.rows || []);
+                      setSavedReportView({
+                        rows: Array.isArray(report.rows) ? report.rows : [],
+                        asOfDate: report.asOfDate || dateValue(report.savedAt) || today
+                      });
                       setOutstandingSearch('');
                       setShowAllOutstanding(true);
                     }}>View</Button>
-                    <Button size="small" onClick={() => exportOutstandingRowsPDF(report.rows || [], 'saved_outstanding')}>PDF</Button>
-                    <Button size="small" onClick={() => printOutstandingRows(report.rows || [])}>Print</Button>
+                    <Button size="small" onClick={() => exportOutstandingRowsPDF(report.rows || [], 'saved_outstanding', report.asOfDate || dateValue(report.savedAt) || today)}>PDF</Button>
+                    <Button size="small" color="success" startIcon={<TableChartIcon />}
+                      onClick={() => exportOutstandingRowsExcel(report.rows || [], 'saved_outstanding', report.asOfDate || dateValue(report.savedAt) || today)}
+                      disabled={!report.rows?.length}>Excel</Button>
+                    <Button size="small" onClick={() => printOutstandingRows(report.rows || [], report.asOfDate || dateValue(report.savedAt) || today)}>Print</Button>
                     <IconButton size="small" color="error" onClick={async () => {
                       if (!window.confirm('Delete this saved outstanding report?')) return;
                       await deleteDoc(doc(db, 'outstandingReports', report.id));
@@ -979,12 +1120,18 @@ const Outstanding = () => {
             <Avatar sx={{ bgcolor: '#2e7d32' }}><AccountBalanceWallet /></Avatar>
             <Box>
               <Typography variant="h5" fontWeight="bold">Outstanding Records</Typography>
-              <Typography variant="body2" color="text.secondary">Current invoice-wise payment balances</Typography>
+              <Typography variant="body2" color="text.secondary">Only unpaid invoice balances. Received cash is shown as paid credit; fully paid bills are excluded.</Typography>
             </Box>
           </Box>
-          <Button variant="outlined" startIcon={<PictureAsPdfIcon />} onClick={generatePDF} sx={{ textTransform: 'none' }}>
-            Export PDF
-          </Button>
+          <Box display="flex" alignItems="center" gap={1.5} flexWrap="wrap">
+            <Button variant="outlined" startIcon={<PictureAsPdfIcon />} onClick={generatePDF} sx={{ textTransform: 'none' }}>
+              Export PDF
+            </Button>
+            <Button variant="outlined" color="success" startIcon={<TableChartIcon />} onClick={generateExcel}
+              disabled={loading} sx={{ textTransform: 'none' }}>
+              Export Excel
+            </Button>
+          </Box>
         </Box>
         <TableContainer>
           <Table size="small">
@@ -1000,39 +1147,45 @@ const Outstanding = () => {
               </TableRow>
             </TableHead>
             <TableBody>
-              {consolidatedOutstandings.map(record => {
-                const invoice = invoices.find(i => i.id === record.invoiceId);
+              {liveOutstandingRows.map(row => {
+                const record = outstandingRecordsByInvoice.get(row.invoiceId);
+                const hasReceiptPayment = (receiptCredits.get(row.invoiceId) || 0) > 0.009;
                 return (
-                  <TableRow key={record.id} hover>
-                    <TableCell>{record.customerName || invoice?.customerName || '-'}</TableCell>
+                  <TableRow key={row.invoiceId} hover>
+                    <TableCell>{row.customerName}</TableCell>
                     <TableCell>
-                      <Typography fontWeight={600}>
-                        {invoice?.invoiceNumber || (record.invoiceId ? record.invoiceId.slice(0, 8) : '-')}
-                      </Typography>
+                      <Typography fontWeight={600}>{row.invoiceNumber}</Typography>
                     </TableCell>
-                    <TableCell align="right">{money(record.totalAmount)}</TableCell>
-                    <TableCell align="right" sx={{ color: 'success.main' }}>{money(record.amountPaid)}</TableCell>
-                    <TableCell align="right" sx={{ color: 'error.main', fontWeight: 'bold' }}>{money(record.remainingAmount)}</TableCell>
-                    <TableCell>{dateValue(record.date) || dateValue(invoice?.date) || '-'}</TableCell>
+                    <TableCell align="right">{money(row.totalAmount)}</TableCell>
+                    <TableCell align="right" sx={{ color: 'success.main' }}>{money(row.amountPaid)}</TableCell>
+                    <TableCell align="right" sx={{ color: 'error.main', fontWeight: 'bold' }}>{money(row.remainingAmount)}</TableCell>
+                    <TableCell>{row.invoiceDate || '-'}</TableCell>
                     <TableCell align="center">
-                      <IconButton
-                        size="small"
-                        color="error"
-                        onClick={() => {
-                          setOutstandingToDelete(record);
-                          setDeleteDialogOpen(true);
-                        }}
-                      >
-                        <Delete fontSize="small" />
-                      </IconButton>
+                      {hasReceiptPayment ? (
+                        <Typography variant="caption" color="text.secondary">Manage receipt</Typography>
+                      ) : record ? (
+                        <IconButton
+                          size="small"
+                          color="error"
+                          disabled={saving}
+                          onClick={() => {
+                            setOutstandingToDelete(record);
+                            setDeleteDialogOpen(true);
+                          }}
+                        >
+                          <Delete fontSize="small" />
+                        </IconButton>
+                      ) : (
+                        <Typography variant="caption" color="text.secondary">—</Typography>
+                      )}
                     </TableCell>
                   </TableRow>
                 );
               })}
-              {!consolidatedOutstandings.length && (
+              {!liveOutstandingRows.length && (
                 <TableRow>
                   <TableCell colSpan={7} align="center" sx={{ py: 3 }}>
-                    No outstanding records found.
+                    No unpaid outstanding bills found.
                   </TableCell>
                 </TableRow>
               )}

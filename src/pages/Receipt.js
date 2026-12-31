@@ -1,6 +1,6 @@
 // src/pages/Receipt.js — Themed UI + QR & Print + Date Range Filter
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { addDoc, collection, getDocs, doc, updateDoc, deleteDoc, query, where, writeBatch } from 'firebase/firestore';
+import { addDoc, collection, getDocs, getDocsFromServer, doc, query, where, writeBatch } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import { uploadInvoice } from '../cloudinaryUpload';
 import { useReactToPrint } from 'react-to-print';
@@ -49,6 +49,191 @@ function numberToWords(num) {
   if (paise > 0) { if (words !== '') words += ' and '; words += convertLessThanOneThousand(paise) + ' Paise'; }
   return words;
 }
+
+// Match Outstanding.js: amountPaid is cumulative, not an extra payment.
+const amountValue = value => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : 0;
+};
+const money = value => amountValue(value).toFixed(2);
+const dateValue = value => {
+  if (!value) return '';
+  if (typeof value === 'string') return value.slice(0, 10);
+  if (typeof value.toDate === 'function') return format(value.toDate(), 'yyyy-MM-dd');
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return format(value, 'yyyy-MM-dd');
+  if (typeof value.seconds === 'number') return format(new Date(value.seconds * 1000), 'yyyy-MM-dd');
+  return '';
+};
+const normalizeInvoiceNo = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const allocationList = receipt => Array.isArray(receipt?.allocations) && receipt.allocations.length
+  ? receipt.allocations
+  : (Array.isArray(receipt?.billAllocations) ? receipt.billAllocations : []);
+const allocationAmount = a => amountValue(a.amount ?? a.allocatedAmount ?? a.paidAmount ?? a.receivedAmount);
+const allocationInvoiceNo = a => String(a.invoiceNumber || a.invoiceNo || a.billNumber || a.ref || '');
+
+// Use an invoice ID first; legacy invoice-number references must be unique.
+const resolveInvoice = (a, invoices) => {
+  const id = String(a.invoiceId || a.billId || '');
+  const exact = id && invoices.find(inv => inv.id === id);
+  if (exact) return exact;
+  const number = allocationInvoiceNo(a);
+  const matches = number ? invoices.filter(inv => String(inv.invoiceNumber || '') === number) : [];
+  return matches.length === 1 ? matches[0] : undefined;
+};
+
+const groupAllocations = (receipt, invoices, strict = false) => {
+  const map = new Map();
+  allocationList(receipt).forEach(a => {
+    if (allocationAmount(a) <= 0) return;
+    const inv = resolveInvoice(a, invoices);
+    if (!inv) {
+      if (strict) throw new Error('An existing receipt allocation cannot be matched to its invoice. Reconcile that receipt before changing it.');
+      return;
+    }
+    const prior = map.get(inv.id);
+    map.set(inv.id, {
+      ...a,
+      invoiceId: inv.id,
+      invoiceNumber: inv.invoiceNumber || inv.id,
+      amount: amountValue((prior?.amount || 0) + allocationAmount(a)),
+      outstandingSynced: a.outstandingSynced === true && (!prior || prior.outstandingSynced === true)
+    });
+  });
+  return map;
+};
+
+const buildBalanceRows = (invoices, records, receiptList, cancellations, editingId) => {
+  const cancelled = new Set(cancellations.filter(c => c.status === 'completed_manual')
+    .map(c => normalizeInvoiceNo(c.invoiceNumber)).filter(Boolean));
+  const latest = new Map();
+  [...records].sort((a, b) => dateValue(a.date).localeCompare(dateValue(b.date)))
+    .forEach(r => latest.set(r.invoiceId, r));
+
+  const old = groupAllocations(receiptList.find(r => r.id === editingId), invoices, true);
+  const otherPaid = new Map();
+  receiptList.filter(r => r.id !== editingId).forEach(r => {
+    groupAllocations(r, invoices).forEach((a, invoiceId) =>
+      otherPaid.set(invoiceId, amountValue((otherPaid.get(invoiceId) || 0) + a.amount)));
+  });
+
+  return invoices.map(inv => {
+    const total = amountValue(inv.totalAmount ?? inv.ticketPrice ?? 0);
+    const advance = amountValue(inv.advanceAmount);
+    const invoicePaid = amountValue(inv.paidAmount ?? inv.amountPaid ?? inv.receivedAmount ?? inv.totalPaid);
+    const record = latest.get(inv.id);
+    const outstandingPaid = amountValue(record?.amountPaid);
+    const other = otherPaid.get(inv.id) || 0;
+    const previous = old.get(inv.id);
+    const oldAmount = previous?.amount || 0;
+    const basePaid = Math.min(total, Math.max(invoicePaid, advance + other));
+    const currentPaid = Math.min(total, Math.max(outstandingPaid, invoicePaid, advance + other + oldAmount));
+    const paidWithoutOld = Math.min(total, Math.max(outstandingPaid, invoicePaid, advance + other));
+    // A saved cumulative record may already include the old receipt.
+    // For synchronized allocations remove it exactly once, subject to other known credit.
+    // For older ambiguous records do not guess how much manual credit to reverse.
+    const naturallyReversible = Math.abs(currentPaid - paidWithoutOld - oldAmount) < 0.005;
+    const syncedReversible = previous?.outstandingSynced && record &&
+      outstandingPaid + 0.005 >= oldAmount &&
+      currentPaid - oldAmount + 0.005 >= basePaid &&
+      Math.abs(outstandingPaid - currentPaid) < 0.005;
+    const isCancelled = inv.status === 'cancelled' || cancelled.has(normalizeInvoiceNo(inv.invoiceNumber));
+    const locked = oldAmount > 0 && (isCancelled || (!naturallyReversible && !syncedReversible));
+    const paid = amountValue(oldAmount > 0 && !locked
+      ? (syncedReversible ? Math.max(basePaid, currentPaid - oldAmount) : paidWithoutOld)
+      : currentPaid);
+    const outstanding = amountValue(total - paid);
+    return {
+      id: inv.id, customerId: inv.customerId, invoiceNumber: inv.invoiceNumber || inv.id,
+      date: dateValue(inv.date || inv.invoiceDate || inv.createdAt),
+      dueDate: dateValue(inv.dueDate || inv.date || inv.invoiceDate || inv.createdAt),
+      total, paid, currentPaid: amountValue(currentPaid), outstanding,
+      oldAmount, previous, record, locked, isCancelled,
+      maxAllocation: locked ? oldAmount : outstanding,
+      status: inv.status
+    };
+  });
+};
+
+// Cash is money already received. Apply it against this customer's open bills
+// (oldest first), rather than leaving an avoidable unallocated payment.
+const isCashMode = mode => String(mode || '').trim().toLowerCase() === 'cash';
+const canAllocateCash = (row, receiptDate) => !row.isCancelled && !row.locked &&
+  row.outstanding > 0.009 && (!row.date || row.date <= receiptDate);
+
+const fillCashAllocations = (invoices, existingRows, receiptAmount, receiptDate) => {
+  const next = { ...existingRows };
+  let remaining = amountValue(receiptAmount - Object.values(next)
+    .reduce((sum, entry) => sum + amountValue(entry.amount), 0));
+  const sorted = [...invoices].sort((a, b) =>
+    (a.date || '9999-12-31').localeCompare(b.date || '9999-12-31') ||
+    String(a.invoiceNumber).localeCompare(String(b.invoiceNumber)) ||
+    String(a.id).localeCompare(String(b.id)));
+  for (const row of sorted) {
+    if (remaining <= 0.009) break;
+    if (!canAllocateCash(row, receiptDate)) continue;
+    const current = amountValue(next[row.id]?.amount);
+    const unusedDue = amountValue(row.outstanding - current);
+    const allocate = Math.min(remaining, unusedDue);
+    if (allocate <= 0.009) continue;
+    next[row.id] = {
+      ...(next[row.id] || {}),
+      amount: money(current + allocate),
+      date: next[row.id]?.date || receiptDate,
+      reference: next[row.id]?.reference || row.invoiceNumber
+    };
+    remaining = amountValue(remaining - allocate);
+  }
+  return next;
+};
+
+// A new cash receipt must apply all available cash (up to the unpaid bills).
+// Genuine excess can remain unallocated as a customer credit.
+const hasUnallocatedCashForDueBills = (invoices, draftRows, receiptAmount, receiptDate) => {
+  const allocated = Object.values(draftRows).reduce((sum, entry) => sum + amountValue(entry.amount), 0);
+  const unusedCash = amountValue(receiptAmount - allocated);
+  return unusedCash > 0.009 && invoices.some(row => canAllocateCash(row, receiptDate) &&
+    amountValue(row.outstanding - amountValue(draftRows[row.id]?.amount)) > 0.009);
+};
+
+// Sync only the delta of this receipt. Never add the outstanding aggregate to
+// receipt totals: both may describe the same earlier payments.
+const planOutstandingChanges = (rows, allocations) => {
+  const byId = new Map(allocations.map(a => [a.invoiceId, a]));
+  for (const a of allocations) {
+    if (!rows.some(r => r.id === a.invoiceId)) throw new Error('Invoice not found. Reload the bill adjustments.');
+  }
+  const changes = [];
+  for (const row of rows) {
+    const a = byId.get(row.id);
+    const nextAmount = a ? allocationAmount(a) : 0;
+    if (Math.abs(nextAmount - row.oldAmount) < 0.005) {
+      if (a && row.previous) {
+        for (const key of ['billAmount', 'previousCredit', 'outstandingBefore', 'remainingAmount']) {
+          if (row.previous[key] !== undefined) a[key] = row.previous[key];
+        }
+        a.outstandingSynced = row.previous.outstandingSynced === true;
+      }
+      continue;
+    }
+    if (row.locked || row.isCancelled) {
+      throw new Error('Invoice ' + row.invoiceNumber + ' has a cancelled or ambiguous historical adjustment. Reconcile it in Outstanding before changing this allocation.');
+    }
+    if (nextAmount - row.outstanding > 0.005) {
+      throw new Error('Allocation for invoice ' + row.invoiceNumber + ' exceeds its current outstanding balance of ₹' + money(row.outstanding) + '. Reload and review the amounts.');
+    }
+    const newPaid = amountValue(row.paid + nextAmount);
+    const remaining = amountValue(row.total - newPaid);
+    if (a) Object.assign(a, {
+      outstandingSynced: true,
+      billAmount: money(row.total),
+      previousCredit: money(row.paid),
+      outstandingBefore: money(row.outstanding),
+      remainingAmount: money(remaining)
+    });
+    changes.push({ row, newPaid, remaining, allocation: a });
+  }
+  return changes;
+};
 
 // ──────────────────────────── Printable Receipt ────────────────────────────
 const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
@@ -125,6 +310,32 @@ const PrintableReceipt = React.forwardRef(({ receipt }, ref) => {
         </tfoot>
       </table>
 
+      {allocationList(receipt).length > 0 && (
+        <div style={{ margin: '15px 0' }}>
+          <p style={{ fontWeight: 'bold' }}>Bill-wise Outstanding Adjustments</p>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+            <thead><tr style={{ background: '#f5f5f5' }}>
+              {['Invoice / Ref.', 'Previous credit (₹)', 'Adjusted (₹)', 'Balance (₹)'].map(label =>
+                <th key={label} style={{ padding: '6px', border: '1px solid #ddd' }}>{label}</th>)}
+            </tr></thead>
+            <tbody>
+              {allocationList(receipt).map((a, index) => (
+                <tr key={index}>
+                  <td style={{ padding: '6px', border: '1px solid #ddd' }}>{allocationInvoiceNo(a) || a.invoiceId || '-'}</td>
+                  <td style={{ padding: '6px', textAlign: 'right', border: '1px solid #ddd' }}>{a.previousCredit == null ? '-' : money(a.previousCredit)}</td>
+                  <td style={{ padding: '6px', textAlign: 'right', border: '1px solid #ddd' }}>{money(allocationAmount(a))}</td>
+                  <td style={{ padding: '6px', textAlign: 'right', border: '1px solid #ddd' }}>{a.remainingAmount == null ? '-' : money(a.remainingAmount)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p style={{ fontSize: '12px', textAlign: 'right' }}>
+            Allocated: ₹{money(allocationList(receipt).reduce((sum, a) => sum + allocationAmount(a), 0))}
+            {' | '}Unallocated: ₹{money(amountValue(receipt.amount) - allocationList(receipt).reduce((sum, a) => sum + allocationAmount(a), 0))}
+          </p>
+        </div>
+      )}
+
       <div style={{ margin: '20px 0' }}>
         <p><strong>Amount in Words:</strong> {numberToWords(parseFloat(receipt.amount || 0))}</p>
       </div>
@@ -185,7 +396,9 @@ const Receipt = () => {
   const [adjustmentInvoices, setAdjustmentInvoices] = useState([]);
   const [adjustmentRows, setAdjustmentRows] = useState({});
   const [adjustmentSearch, setAdjustmentSearch] = useState('');
+  const [cashAutoAllocate, setCashAutoAllocate] = useState(false);
   const [savingReceipt, setSavingReceipt] = useState(false);
+  const [adjustmentError, setAdjustmentError] = useState('');
   const [isUploadingDocument, setIsUploadingDocument] = useState(false);
 
   // Print State
@@ -276,6 +489,8 @@ const Receipt = () => {
   }, []);
 
   const handleCustomerSelect = (value) => {
+    setAdjustmentInvoices([]);
+    setAdjustmentRows({});
     setSelectedCustomer(value || null);
     setFormData(prev => ({ ...prev, customerId: value?.id || '' }));
   };
@@ -284,7 +499,7 @@ const Receipt = () => {
     const { name, value } = e.target;
 
     if (name === 'paymentMode') {
-      const selectedBank = banks.find(b => b.bankName === value);
+      const selectedBank = !isCashMode(value) && banks.find(b => b.bankName === value);
 
       if (selectedBank) {
         setFormData(prev => ({
@@ -298,6 +513,7 @@ const Receipt = () => {
         setFormData(prev => ({
           ...prev,
           paymentMode: value,
+          paymentName: isCashMode(value) ? '' : prev.paymentName,
           bankId: '',
           bankName: '',
           accountNumber: ''
@@ -317,6 +533,10 @@ const Receipt = () => {
     });
     setSelectedCustomer(null);
     setEditingId(null);
+    setAdjustmentInvoices([]);
+    setAdjustmentRows({});
+    setCashAutoAllocate(false);
+    setAdjustmentError('');
     setError(null);
   };
 
@@ -401,59 +621,83 @@ const Receipt = () => {
     }
   };
 
+  const loadAdjustmentData = async (customerId, receiptId) => {
+    // Read current server balances, not stale copies from the receipt page.
+    const [invoiceSnap, receiptSnap, outstandingSnap, cancellationSnap] = await Promise.all([
+      getDocsFromServer(query(collection(db, 'invoices'), where('customerId', '==', customerId))),
+      getDocsFromServer(query(collection(db, 'receipts'), where('customerId', '==', customerId))),
+      getDocsFromServer(collection(db, 'outstandings')),
+      getDocsFromServer(collection(db, 'cancellations'))
+    ]);
+    const toRows = snap => snap.docs.map(d => ({ ...d.data(), id: d.id }));
+    const customerReceipts = toRows(receiptSnap);
+    if (receiptId && !customerReceipts.some(r => r.id === receiptId)) {
+      throw new Error('The receipt or its customer has changed. Reload the page before editing.');
+    }
+    return buildBalanceRows(toRows(invoiceSnap), toRows(outstandingSnap),
+      customerReceipts, toRows(cancellationSnap), receiptId);
+  };
+
+  const writeOutstandingChanges = (batch, changes, customerName, paymentDate, now) => {
+    changes.forEach(({ row, newPaid, remaining, allocation }) => {
+      const previousDate = dateValue(row.record?.date);
+      const adjustmentDate = allocation?.date || paymentDate;
+      const data = {
+        customerId: row.customerId,
+        customerName,
+        invoiceId: row.id,
+        totalAmount: row.total,
+        amountPaid: newPaid,
+        remainingAmount: remaining,
+        // Retain the newest payment date when a receipt is backdated.
+        date: previousDate > adjustmentDate ? previousDate : adjustmentDate,
+        updatedAt: now
+      };
+      const outstandingRef = row.record
+        ? doc(db, 'outstandings', row.record.id)
+        : doc(collection(db, 'outstandings'));
+      if (row.record) batch.update(outstandingRef, data);
+      else batch.set(outstandingRef, data);
+      batch.update(doc(db, 'invoices', row.id), {
+        status: remaining <= 0.009 ? 'paid' : (newPaid > 0.009 ? 'partially_paid' : 'active')
+      });
+    });
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (loading || savingReceipt) return;
     setError(null);
+    setAdjustmentError('');
+    setLoading(true);
     try {
       if (!formData.customerId || !formData.amount || !formData.date) throw new Error('Please fill all required fields');
       const amount = Number(formData.amount);
-      if (!Number.isFinite(amount) || amount <= 0) throw new Error('Amount must be greater than zero');
+      if (!Number.isFinite(amount) || amount <= 0 || Math.abs(amount - amountValue(amount)) > 0.000001) {
+        throw new Error('Enter a positive receipt amount with no more than two decimal places.');
+      }
 
-      const [invoiceSnap, receiptSnap] = await Promise.all([
-        getDocs(query(collection(db, 'invoices'), where('customerId', '==', formData.customerId))),
-        getDocs(query(collection(db, 'receipts'), where('customerId', '==', formData.customerId)))
-      ]);
-      const existingReceipts = receiptSnap.docs
-        .filter(d => d.id !== editingId)
-        .map(d => d.data());
-
-      const paidByInvoice = {};
-      existingReceipts.forEach(r => (r.allocations || []).forEach(a => {
-        const id = a.invoiceId;
-        paidByInvoice[id] = (paidByInvoice[id] || 0) + (Number(a.amount) || 0);
-      }));
-
-      const invoices = invoiceSnap.docs.map(d => {
-        const data = d.data();
-        const total = Number(data.totalAmount) || 0;
-        const paid = paidByInvoice[d.id] || 0;
-        const oldAllocation = (receipts.find(r => r.id === editingId)?.allocations || [])
-          .filter(a => a.invoiceId === d.id).reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
-        const outstanding = Math.max(0, total - paid);
-        return {
-          id: d.id,
-          invoiceNumber: data.invoiceNumber || d.id,
-          date: data.date || '',
-          dueDate: data.dueDate || data.date || '',
-          total,
-          paid: paid,
-          outstanding: outstanding + oldAllocation,
-          status: data.status
-        };
-      }).filter(i => i.status !== 'cancelled' && i.outstanding > 0)
-        .sort((a, b) => String(a.date).localeCompare(String(b.date)));
-
+      const rows = await loadAdjustmentData(formData.customerId, editingId);
+      const invoices = rows.filter(inv => (!inv.isCancelled && inv.outstanding > 0.009) || inv.oldAmount > 0)
+        .sort((a, b) => a.date.localeCompare(b.date));
       const oldRows = {};
-      (receipts.find(r => r.id === editingId)?.allocations || []).forEach(a => {
-        oldRows[a.invoiceId] = { amount: String(a.amount), date: a.date || formData.date, reference: a.reference || '' };
+      invoices.filter(inv => inv.oldAmount > 0).forEach(inv => {
+        oldRows[inv.id] = { amount: money(inv.oldAmount), date: dateValue(inv.previous.date) || formData.date, reference: inv.previous.reference || inv.invoiceNumber };
       });
+      const previousReceipt = receipts.find(r => r.id === editingId);
+      const autoCash = isCashMode(formData.paymentMode) &&
+        (!editingId || previousReceipt?.cashAllocationPolicy === 'invoice_credit_v1');
+      // Do not silently reapply an older cash receipt: its payment may already
+      // be present in a manually saved Outstanding adjustment.
+      setCashAutoAllocate(autoCash);
       setAdjustmentInvoices(invoices);
-      setAdjustmentRows(oldRows);
+      setAdjustmentRows(autoCash ? fillCashAllocations(invoices, oldRows, amount, formData.date) : oldRows);
       setAdjustmentSearch('');
       setAdjustmentOpen(true);
     } catch (err) {
       setError(err.message || 'Unable to load customer invoices for adjustment.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -466,88 +710,117 @@ const Receipt = () => {
 
   const allocationTotal = Object.values(adjustmentRows).reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
   const receiptAmount = Number(formData.amount) || 0;
-  const remainingReceipt = Math.max(0, receiptAmount - allocationTotal);
+  const remainingReceipt = amountValue(receiptAmount - allocationTotal);
+  const backToBillsRequired = isCashMode(formData.paymentMode) && cashAutoAllocate &&
+    hasUnallocatedCashForDueBills(adjustmentInvoices, adjustmentRows, receiptAmount, formData.date);
+
+  const handleAutoAllocateCash = () => {
+    setAdjustmentError('');
+    setCashAutoAllocate(true);
+    setAdjustmentRows(previous => fillCashAllocations(adjustmentInvoices, previous, receiptAmount, formData.date));
+  };
 
   const confirmSaveReceipt = async () => {
     if (savingReceipt) return;
     setError(null);
-    const allocations = adjustmentInvoices
-      .filter(inv => Number(adjustmentRows[inv.id]?.amount) > 0)
-      .map(inv => ({
-        invoiceId: inv.id,
-        invoiceNumber: inv.invoiceNumber,
-        amount: Number(adjustmentRows[inv.id].amount).toFixed(2),
-        date: adjustmentRows[inv.id].date || formData.date,
-        reference: adjustmentRows[inv.id].reference || inv.invoiceNumber
-      }));
-
-    if (allocationTotal - receiptAmount > 0.009) {
-      setError('Allocated amount cannot be greater than the receipt amount.');
-      return;
-    }
-    for (const a of allocations) {
-      const inv = adjustmentInvoices.find(i => i.id === a.invoiceId);
-      if (Number(a.amount) - inv.outstanding > 0.009) {
-        setError(`Allocation for invoice ${a.invoiceNumber} exceeds its outstanding balance.`);
-        return;
-      }
-    }
-
+    setAdjustmentError('');
     setSavingReceipt(true);
     try {
+      const allocations = [];
+      for (const inv of adjustmentInvoices) {
+        const input = adjustmentRows[inv.id] || {};
+        const amount = Number(input.amount || 0);
+        if (!Number.isFinite(amount) || amount < 0 || Math.abs(amount - amountValue(amount)) > 0.000001) {
+          throw new Error('Enter a valid non-negative amount for invoice ' + inv.invoiceNumber + '.');
+        }
+        if (amount > 0) allocations.push({
+          invoiceId: inv.id,
+          invoiceNumber: inv.invoiceNumber,
+          amount: money(amount),
+          date: input.date || formData.date,
+          reference: input.reference || inv.invoiceNumber
+        });
+      }
+      if (allocationTotal - receiptAmount > 0.009) {
+        throw new Error('Allocated amount cannot be greater than the receipt amount.');
+      }
+
+      // Recheck live balances before saving, including adjustments made while the dialog was open.
+      const freshRows = await loadAdjustmentData(formData.customerId, editingId);
+      // If someone adjusted a selected bill after the dialog opened, require review.
+      for (const shown of adjustmentInvoices) {
+        if (!shown.oldAmount && !allocations.some(a => a.invoiceId === shown.id)) continue;
+        const fresh = freshRows.find(row => row.id === shown.id);
+        if (!fresh || fresh.paid !== shown.paid || fresh.outstanding !== shown.outstanding ||
+            fresh.oldAmount !== shown.oldAmount || fresh.locked !== shown.locked ||
+            fresh.isCancelled !== shown.isCancelled) {
+          throw new Error('Balance changed for invoice ' + shown.invoiceNumber +
+            '. Choose Back to Receipt and reopen the adjustment to review the latest amount.');
+        }
+      }
+      const freshDraft = Object.fromEntries(allocations.map(a => [a.invoiceId, a]));
+      if (isCashMode(formData.paymentMode) && cashAutoAllocate &&
+          hasUnallocatedCashForDueBills(freshRows, freshDraft, receiptAmount, formData.date)) {
+        throw new Error('Some cash is still unallocated while eligible bills are unpaid. Use Allocate Cash to Bills, or reopen the adjustment if the balance has changed.');
+      }
+      const changes = planOutstandingChanges(freshRows, allocations);
       const now = new Date().toISOString();
-      const receiptData = {
+      const savedReceipt = {
         ...formData,
         customerName: selectedCustomer?.name || '',
         customerPhone: selectedCustomer?.phone || '',
-        amount: receiptAmount.toFixed(2),
+        amount: money(receiptAmount),
         allocations,
-        unallocatedAmount: remainingReceipt.toFixed(2),
+        billAllocations: [], // Do not let a legacy allocation array reappear after editing.
+        unallocatedAmount: money(remainingReceipt),
+        // Cash already applied by this receipt is never treated as a new debit.
+        cashAllocationPolicy: isCashMode(formData.paymentMode) && cashAutoAllocate ? 'invoice_credit_v1' : '',
         updatedAt: now
       };
       const batch = writeBatch(db);
-      let receiptRef;
-      if (editingId) {
-        receiptRef = doc(db, 'receipts', editingId);
-        batch.update(receiptRef, receiptData);
-      } else {
-        receiptRef = doc(collection(db, 'receipts'));
-        batch.set(receiptRef, { ...receiptData, createdAt: now });
-      }
+      const receiptDoc = editingId ? doc(db, 'receipts', editingId) : doc(collection(db, 'receipts'));
+      if (editingId) batch.update(receiptDoc, savedReceipt);
+      else batch.set(receiptDoc, { ...savedReceipt, createdAt: now });
 
       const ledgerQuery = query(ledgerCollectionRef, where('receiptNo', '==', formData.receiptNo), where('type', '==', 'receipt'));
-      const ledgerSnap = await getDocs(ledgerQuery);
+      const ledgerSnap = await getDocsFromServer(ledgerQuery);
       const ledgerData = {
-        ...receiptData,
+        ...savedReceipt,
         type: 'receipt',
         amount: receiptAmount,
-        receiptId: receiptRef.id,
+        receiptId: receiptDoc.id,
         entryDate: now
       };
-      if (ledgerSnap.empty) {
-        const ledgerRef = doc(collection(db, 'accountLedger'));
-        batch.set(ledgerRef, ledgerData);
-      } else {
-        ledgerSnap.docs.forEach(d => batch.update(doc(db, 'accountLedger', d.id), ledgerData));
-      }
+      const matchingLedger = ledgerSnap.docs.filter(d => !d.data().receiptId || d.data().receiptId === receiptDoc.id);
+      if (matchingLedger.length === 0) batch.set(doc(collection(db, 'accountLedger')), ledgerData);
+      else matchingLedger.forEach(d => batch.update(doc(db, 'accountLedger', d.id), ledgerData));
+
+      writeOutstandingChanges(batch, changes, savedReceipt.customerName, formData.date, now);
+      // Receipt, ledger, cumulative payment and invoice status commit together.
       await batch.commit();
 
-      const snap = await getDocs(receiptsCollectionRef);
-      const fresh = snap.docs.map(d => ({ ...d.data(), id: d.id, amount: parseFloat(d.data().amount) || 0 }))
+      let fresh = [...receipts.filter(r => r.id !== receiptDoc.id), { ...savedReceipt, id: receiptDoc.id, amount: receiptAmount }]
         .sort((a, b) => (parseInt(b.receiptNo) || 0) - (parseInt(a.receiptNo) || 0));
+      try {
+        const snap = await getDocsFromServer(receiptsCollectionRef);
+        fresh = snap.docs.map(d => ({ ...d.data(), id: d.id, amount: parseFloat(d.data().amount) || 0 }))
+          .sort((a, b) => (parseInt(b.receiptNo) || 0) - (parseInt(a.receiptNo) || 0));
+      } catch (err) { console.warn('Receipt saved; refresh failed:', err); }
       setReceipts(fresh);
       setAdjustmentOpen(false);
       resetForm(fresh);
-      setError({ message: `Receipt ${editingId ? 'updated' : 'created'} and allocations saved successfully.`, severity: 'success' });
+      setError({ message: `Receipt ${editingId ? 'updated' : 'created'} and outstanding adjustments saved successfully.`, severity: 'success' });
     } catch (err) {
       console.error('Receipt save failed:', err);
-      setError(err.message || 'Failed to save receipt and allocations.');
+      setAdjustmentError(err.message || 'Failed to save receipt and outstanding adjustments.');
     } finally {
       setSavingReceipt(false);
     }
   };
 
   const handleEdit = (receipt) => {
+    setAdjustmentInvoices([]);
+    setAdjustmentRows({});
     setSelectedCustomer(customers.find(c => c.id === receipt.customerId) || null);
     setEditingId(receipt.id);
     setFormData({
@@ -561,25 +834,31 @@ const Receipt = () => {
   };
 
   const confirmDelete = async () => {
+    if (!receiptToDelete || savingReceipt) return;
+    setSavingReceipt(true);
+    setAdjustmentError('');
     try {
-      await deleteDoc(doc(db, 'receipts', receiptToDelete.id));
-
+      const rows = await loadAdjustmentData(receiptToDelete.customerId, receiptToDelete.id);
+      const changes = planOutstandingChanges(rows, []);
       const q = query(ledgerCollectionRef, where('receiptNo', '==', receiptToDelete.receiptNo), where('type', '==', 'receipt'));
-      const ledgerSnap = await getDocs(q);
-      for (const lDoc of ledgerSnap.docs) {
-        await deleteDoc(doc(db, 'accountLedger', lDoc.id));
-      }
+      const ledgerSnap = await getDocsFromServer(q);
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'receipts', receiptToDelete.id));
+      ledgerSnap.docs.filter(d => !d.data().receiptId || d.data().receiptId === receiptToDelete.id)
+        .forEach(d => batch.delete(doc(db, 'accountLedger', d.id)));
+      writeOutstandingChanges(batch, changes, receiptToDelete.customerName || '', receiptToDelete.date, new Date().toISOString());
+      await batch.commit();
 
-      const snap = await getDocs(receiptsCollectionRef);
-      const fresh = snap.docs.map(d => ({ ...d.data(), id: d.id, amount: parseFloat(d.data().amount) || 0 }))
-        .sort((a, b) => (parseInt(b.receiptNo) || 0) - (parseInt(a.receiptNo) || 0));
-
+      const fresh = receipts.filter(r => r.id !== receiptToDelete.id);
       setReceipts(fresh);
       setDeleteDialogOpen(false);
       if (editingId === receiptToDelete.id) resetForm(fresh);
-      setError({ message: 'Receipt deleted successfully!', severity: 'success' });
+      setReceiptToDelete(null);
+      setError({ message: 'Receipt deleted and outstanding balances restored successfully!', severity: 'success' });
     } catch (err) {
-      setError('Failed to delete receipt.');
+      setAdjustmentError(err.message || 'Failed to delete receipt safely.');
+    } finally {
+      setSavingReceipt(false);
     }
   };
 
@@ -687,6 +966,43 @@ const Receipt = () => {
       } catch (e) { console.warn('Signature failed', e); }
       doc.text('Authorised Signatory', 150, bankY + 25);
 
+      const billAllocations = allocationList(receipt);
+      if (billAllocations.length) {
+        y = bankY + 42;
+        const pageHeight = doc.internal.pageSize.getHeight();
+        const drawHeading = () => {
+          doc.setFontSize(11); doc.setFont('helvetica', 'bold');
+          doc.text('Bill-wise Outstanding Adjustments', 20, y);
+          y += 8;
+          doc.setFontSize(9);
+          doc.text('Invoice / Ref.', 20, y);
+          doc.text('Prev. credit', 112, y, { align: 'right' });
+          doc.text('Adjusted', 150, y, { align: 'right' });
+          doc.text('Balance', 190, y, { align: 'right' });
+          y += 4;
+          doc.line(20, y, 190, y);
+          y += 6;
+          doc.setFont('helvetica', 'normal');
+        };
+        if (y + 35 > pageHeight - 15) { doc.addPage(); y = 20; }
+        drawHeading();
+        billAllocations.forEach(a => {
+          const lines = doc.splitTextToSize(allocationInvoiceNo(a) || a.invoiceId || '-', 65);
+          const height = Math.max(6, lines.length * 4 + 2);
+          if (y + height > pageHeight - 15) { doc.addPage(); y = 20; drawHeading(); }
+          doc.text(lines, 20, y);
+          doc.text(a.previousCredit == null ? '-' : money(a.previousCredit), 112, y, { align: 'right' });
+          doc.text(money(allocationAmount(a)), 150, y, { align: 'right' });
+          doc.text(a.remainingAmount == null ? '-' : money(a.remainingAmount), 190, y, { align: 'right' });
+          y += height;
+        });
+        if (y + 12 > pageHeight - 15) { doc.addPage(); y = 20; }
+        const allocated = billAllocations.reduce((sum, a) => sum + allocationAmount(a), 0);
+        doc.setFont('helvetica', 'bold');
+        doc.text('Total allocated: INR ' + money(allocated) + ' | Unallocated: INR ' +
+          money(amountValue(receipt.amount) - allocated), 20, y + 5);
+      }
+
       return doc;
     } catch (err) {
       console.error(err);
@@ -791,7 +1107,7 @@ const Receipt = () => {
   // ─── Combined filter for receipt history (search + date range) ───
   const filteredReceipts = receipts.filter(r => {
     const term = historySearch.trim().toLowerCase();
-    const matchesSearch = !term || [r.customerName, r.receiptNo, ...(r.allocations || []).map(a => a.invoiceNumber)]
+    const matchesSearch = !term || [r.customerName, r.receiptNo, ...allocationList(r).map(allocationInvoiceNo)]
       .some(v => String(v || '').toLowerCase().includes(term));
 
     const rDate = String(r.date || '').slice(0, 10);
@@ -859,7 +1175,17 @@ const Receipt = () => {
               <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
                   <Autocomplete
-                    options={customers.filter(c => c.isActive !== false || c.id === formData.customerId)}
+                    options={customers
+                      .filter(c => c.isActive !== false || c.id === formData.customerId)
+                      .sort((a, b) => Number(b.id === formData.customerId) - Number(a.id === formData.customerId))
+                      .filter((customer, index, list) => {
+                        const normalize = value => String(value || '').trim().toLowerCase();
+                        return index === list.findIndex(c =>
+                          normalize(c.name) === normalize(customer.name) &&
+                          normalize(c.phone) === normalize(customer.phone) &&
+                          normalize(c.email) === normalize(customer.email)
+                        );
+                      })}
                     getOptionLabel={(c) => c?.name || ''}
                     value={selectedCustomer}
                     onChange={(_, value) => handleCustomerSelect(value)}
@@ -874,7 +1200,7 @@ const Receipt = () => {
                       );
                     }}
                     noOptionsText="No customers found"
-                    disabled={loading}
+                    disabled={loading || !!editingId}
                     renderOption={(props, option) => (
                       <li {...props} key={option.id}>
                         <Box>
@@ -1128,7 +1454,14 @@ const Receipt = () => {
                       </Typography>
                     )}
                   </TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 'bold' }}>{r.amount.toFixed(2)}</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 'bold' }}>
+                    {r.amount.toFixed(2)}
+                    {allocationList(r).length > 0 && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        Allocated: ₹{money(allocationList(r).reduce((sum, a) => sum + allocationAmount(a), 0))}
+                      </Typography>
+                    )}
+                  </TableCell>
                   <TableCell>
                     {r.docUrl ? (
                       <Tooltip title={`View / download ${r.docName || 'attachment'}`}>
@@ -1156,7 +1489,7 @@ const Receipt = () => {
                         </IconButton>
                       </Tooltip>
                       <Tooltip title="Delete Receipt">
-                        <IconButton onClick={() => { setReceiptToDelete(r); setDeleteDialogOpen(true); }} color="error" size="small">
+                        <IconButton onClick={() => { setReceiptToDelete(r); setAdjustmentError(''); setDeleteDialogOpen(true); }} color="error" size="small">
                           <Delete fontSize="small" />
                         </IconButton>
                       </Tooltip>
@@ -1190,6 +1523,28 @@ const Receipt = () => {
             <Typography fontWeight="bold" color="secondary.main">Account: {selectedCustomer?.name || '-'}</Typography>
             <Typography fontWeight="bold" color="secondary.main">Receipt Amount: ₹{receiptAmount.toFixed(2)}</Typography>
           </Box>
+          {adjustmentError && <Alert severity="error" sx={{ mb: 2 }}>{adjustmentError}</Alert>}
+          <Alert severity="info" sx={{ mb: 2 }}>
+            Previous Credit includes advance payments, earlier receipt allocations and saved Outstanding adjustments without counting the same payment twice.
+          </Alert>
+          {isCashMode(formData.paymentMode) && (
+            <Alert severity={editingId && !cashAutoAllocate ? 'warning' : 'success'} sx={{ mb: 2 }}
+              action={<Button color="inherit" size="small" onClick={handleAutoAllocateCash} disabled={savingReceipt}>
+                Allocate Cash to Bills
+              </Button>}>
+              {editingId && !cashAutoAllocate
+                ? 'Older receipt: check whether this cash was already posted through Outstanding. If it was not, allocate it to the correct bills and save. Do not apply a payment twice.'
+                : 'Cash is already received. Review the allocation against unpaid bills below. You may change the invoice selection. Only an amount greater than the eligible unpaid bills stays as customer credit.'}
+            </Alert>
+          )}
+          {backToBillsRequired && (
+            <Alert severity="warning" sx={{ mb: 2 }}>Allocate the remaining cash to the eligible unpaid bills before saving.</Alert>
+          )}
+          {adjustmentInvoices.some(inv => inv.locked) && (
+            <Alert severity="warning" sx={{ mb: 2 }}>
+              A historical allocation is locked because its invoice was cancelled or its earlier cumulative payment cannot be safely separated. Existing amounts are preserved; reconcile them before editing or deleting those allocations.
+            </Alert>
+          )}
           <TextField fullWidth size="small" label="Search invoice number" value={adjustmentSearch}
             onChange={e => setAdjustmentSearch(e.target.value)} sx={{ mb: 2 }} />
           <TableContainer component={Paper} variant="outlined" sx={{ maxHeight: 430 }}>
@@ -1199,6 +1554,7 @@ const Receipt = () => {
                 <TableCell align="right">Bill Amount (₹)</TableCell><TableCell align="right">Previous Credit (₹)</TableCell>
                 <TableCell align="right">Outstanding (₹)</TableCell><TableCell width="16%">Adjust Amount (₹)</TableCell>
                 <TableCell width="16%">Adjustment Date</TableCell>
+                <TableCell align="right">Balance After (₹)</TableCell>
               </TableRow></TableHead>
               <TableBody>
                 {adjustmentInvoices.filter(inv => String(inv.invoiceNumber).toLowerCase().includes(adjustmentSearch.toLowerCase())).map((inv, idx) => (
@@ -1210,27 +1566,37 @@ const Receipt = () => {
                     <TableCell align="right">{inv.paid.toFixed(2)}</TableCell>
                     <TableCell align="right" sx={{ color: 'error.main', fontWeight: 700 }}>{inv.outstanding.toFixed(2)}</TableCell>
                     <TableCell><TextField size="small" type="number" fullWidth value={adjustmentRows[inv.id]?.amount || ''}
-                      inputProps={{ min: 0, max: inv.outstanding, step: '0.01' }} onChange={e => changeAllocation(inv.id, 'amount', e.target.value)} /></TableCell>
+                      disabled={inv.locked || savingReceipt}
+                      inputProps={{ min: 0, max: inv.maxAllocation, step: '0.01' }}
+                      error={Number(adjustmentRows[inv.id]?.amount || 0) > inv.maxAllocation + 0.009 || Number(adjustmentRows[inv.id]?.amount || 0) < 0}
+                      onChange={e => changeAllocation(inv.id, 'amount', e.target.value)} /></TableCell>
                     <TableCell><TextField size="small" type="date" fullWidth value={adjustmentRows[inv.id]?.date || formData.date}
+                      disabled={inv.locked || savingReceipt}
                       onChange={e => changeAllocation(inv.id, 'date', e.target.value)} InputLabelProps={{ shrink: true }} /></TableCell>
+                    <TableCell align="right" sx={{ fontWeight: 700, color: 'success.main' }}>
+                      {money(inv.locked ? inv.outstanding : inv.outstanding - amountValue(adjustmentRows[inv.id]?.amount))}
+                    </TableCell>
                   </TableRow>
                 ))}
-                {adjustmentInvoices.length === 0 && <TableRow><TableCell colSpan={8} align="center" sx={{ py: 4 }}>No open invoices found for this customer. You can still save the receipt as unallocated credit.</TableCell></TableRow>}
+                {adjustmentInvoices.length === 0 && <TableRow><TableCell colSpan={9} align="center" sx={{ py: 4 }}>No open invoices found for this customer. You can still save the receipt as unallocated credit.</TableCell></TableRow>}
               </TableBody>
             </Table>
           </TableContainer>
           <Grid container spacing={2} sx={{ mt: 2 }}>
             <Grid size={{ xs: 12, md: 4 }}><Paper variant="outlined" sx={{ p: 2 }}><Typography variant="caption">Receipt Amount</Typography><Typography variant="h6" fontWeight={800}>₹{receiptAmount.toFixed(2)}</Typography></Paper></Grid>
             <Grid size={{ xs: 12, md: 4 }}><Paper variant="outlined" sx={{ p: 2 }}><Typography variant="caption">Total Allocated (Credit)</Typography><Typography variant="h6" color="success.main" fontWeight={800}>₹{allocationTotal.toFixed(2)}</Typography></Paper></Grid>
-            <Grid size={{ xs: 12, md: 4 }}><Paper variant="outlined" sx={{ p: 2 }}><Typography variant="caption">Unallocated Amount</Typography><Typography variant="h6" color={remainingReceipt > 0.009 ? 'warning.main' : 'success.main'} fontWeight={800}>₹{remainingReceipt.toFixed(2)}</Typography></Paper></Grid>
+            <Grid size={{ xs: 12, md: 4 }}><Paper variant="outlined" sx={{ p: 2 }}><Typography variant="caption">{isCashMode(formData.paymentMode) ? 'Unallocated Cash Credit' : 'Unallocated Amount'}</Typography><Typography variant="h6" color={remainingReceipt > 0.009 ? 'warning.main' : 'success.main'} fontWeight={800}>₹{remainingReceipt.toFixed(2)}</Typography></Paper></Grid>
           </Grid>
           <Alert severity="info" sx={{ mt: 2 }}>
-            Enter the credit amount against each invoice. The adjustment date is stored with each allocation. The receipt is recorded once in Customer Ledger; allocations are saved as bill-wise details and are not added as duplicate credits.
+            Enter the credit amount against each invoice. Confirming saves the receipt once in Customer Ledger and updates the same invoice-wise balances used by Outstanding Management. Previous payments are not added to this receipt amount. Print or export the saved receipt from Receipt History to include bill-wise adjustments.
           </Alert>
         </DialogContent>
         <DialogActions sx={{ p: 2 }}>
           <Button onClick={() => setAdjustmentOpen(false)} disabled={savingReceipt}>Back to Receipt</Button>
-          <Button variant="contained" onClick={confirmSaveReceipt} disabled={savingReceipt || allocationTotal - receiptAmount > 0.009}
+          <Button variant="contained" onClick={confirmSaveReceipt} disabled={savingReceipt || backToBillsRequired || allocationTotal - receiptAmount > 0.009 || adjustmentInvoices.some(inv => {
+            const n = Number(adjustmentRows[inv.id]?.amount || 0);
+            return !Number.isFinite(n) || n < 0 || n > inv.maxAllocation + 0.009;
+          })}
             startIcon={savingReceipt ? <CircularProgress size={18} color="inherit" /> : <Add />}>
             {savingReceipt ? 'Saving...' : 'Confirm & Save Receipt'}
           </Button>
@@ -1238,14 +1604,15 @@ const Receipt = () => {
       </Dialog>
 
       {/* ─── Dialogs ─── */}
-      <Dialog open={deleteDialogOpen} onClose={() => setDeleteDialogOpen(false)}>
+      <Dialog open={deleteDialogOpen} onClose={() => !savingReceipt && setDeleteDialogOpen(false)}>
         <DialogTitle>Delete Receipt?</DialogTitle>
         <DialogContent>
-          <Typography>This will also remove the entry from the Account Ledger. This cannot be undone.</Typography>
+          {adjustmentError && <Alert severity="error" sx={{ mb: 2 }}>{adjustmentError}</Alert>}
+          <Typography>This will remove the entry from the Account Ledger and reverse its invoice allocations where they can be safely identified. This cannot be undone.</Typography>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDeleteDialogOpen(false)}>Cancel</Button>
-          <Button onClick={confirmDelete} color="error" variant="contained">Delete</Button>
+          <Button onClick={() => setDeleteDialogOpen(false)} disabled={savingReceipt}>Cancel</Button>
+          <Button onClick={confirmDelete} color="error" variant="contained" disabled={savingReceipt}>{savingReceipt ? 'Deleting...' : 'Delete'}</Button>
         </DialogActions>
       </Dialog>
 
